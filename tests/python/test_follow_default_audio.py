@@ -348,3 +348,93 @@ def test_simulate_track_helpers_reject_invalid_track_name(tmp_path: Path) -> Non
             session.simulate_default_device_change("bluetooth", "dev1")
     finally:
         session.stop()
+
+
+def test_switch_mic_failure_reverts_follow_system_default_flag(tmp_path: Path) -> None:
+    """Failed switch_mic reverts is_follow_system_default() in both directions."""
+    config = quinoa_audio.RecordingConfig(
+        output_dir=str(tmp_path),
+        mic_device_id=None,
+        system_audio=False,
+        sample_rate=48000,
+    )
+    session = quinoa_audio.start_recording(config)
+    try:
+        _collect_events_until(session, lambda evs: any(e.type_ == "started" for e in evs))
+        assert session.is_follow_system_default() is True
+
+        # Follow System Default -> failed manual override reverts to True.
+        session.simulate_next_mic_switch_failure()
+        session.switch_mic("missing_usb_mic")
+        events = _collect_events_until(
+            session,
+            lambda evs: any(e.type_ == "mic_switch_failed" for e in evs),
+        )
+        assert any(e.type_ == "mic_switch_failed" for e in events)
+        assert session.is_follow_system_default() is True
+
+        # Valid switch to manual mic succeeds.
+        session.switch_mic("usb_desk_mic")
+        events = _collect_events_until(
+            session,
+            lambda evs: any(
+                e.type_ == "mic_switched" and e.device_id == "usb_desk_mic" for e in evs
+            ),
+        )
+        assert any(e.type_ == "mic_switched" and e.device_id == "usb_desk_mic" for e in events)
+        assert session.is_follow_system_default() is False
+
+        # Manual override -> failed switch back to default reverts to False.
+        session.simulate_next_mic_switch_failure()
+        session.switch_mic(None)
+        events = _collect_events_until(
+            session,
+            lambda evs: any(e.type_ == "mic_switch_failed" for e in evs),
+        )
+        assert any(e.type_ == "mic_switch_failed" and e.device_id == "usb_desk_mic" for e in events)
+        assert session.is_follow_system_default() is False
+    finally:
+        session.stop()
+
+
+def test_short_dropout_gap_under_100ms_preserves_order_and_dual_track_alignment(
+    tmp_path: Path,
+) -> None:
+    """A brief (<100ms) mic dropout pads silence before resumed audio and stays aligned with system."""
+    config = quinoa_audio.RecordingConfig(
+        output_dir=str(tmp_path),
+        mic_device_id=None,
+        system_audio=True,
+        sample_rate=48000,
+    )
+    session = quinoa_audio.start_recording(config)
+    _collect_events_until(session, lambda evs: any(e.type_ == "started" for e in evs))
+
+    time.sleep(0.08)
+    session.simulate_track_dropout("mic", "brief pipewire route blip")
+    time.sleep(0.035)
+    session.simulate_track_reattach("mic", "mock_mic_1")
+    time.sleep(0.08)
+    session.stop()
+
+    mic_rate, mic_channels, mic_frames, mic_samples = _read_wav_pcm16(tmp_path / "microphone.wav")
+    sys_rate, sys_channels, sys_frames, _ = _read_wav_pcm16(tmp_path / "system.wav")
+
+    assert mic_rate == 48000
+    assert mic_channels == 1
+    assert sys_rate == 48000
+    assert sys_channels == 2
+
+    # Silence gap appears strictly between pre-dropout and post-reattach live audio.
+    first_zero = mic_samples.index(0)
+    last_zero = len(mic_samples) - 1 - mic_samples[::-1].index(0)
+    assert first_zero > 0
+    assert last_zero < len(mic_samples) - 1
+    assert all(s == 0 for s in mic_samples[first_zero : last_zero + 1])
+    silence_frames = last_zero - first_zero + 1
+    assert silence_frames >= 480, f"Expected >=10ms silence for 35ms gap, got {silence_frames}"
+
+    # Dual-track alignment: mic and system frame counts match within 10ms (480 frames).
+    assert abs(mic_frames - sys_frames) <= 480, (
+        f"Dual-track drift too large: mic={mic_frames}, sys={sys_frames}"
+    )
