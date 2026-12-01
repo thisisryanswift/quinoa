@@ -1,6 +1,6 @@
 ---
 id: qui-ye15
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-01T17:39:16Z
@@ -19,3 +19,9 @@ Address Opus/Astra review findings in quinoa/audio/call_controller.py, notificat
 5. Remove redundant cross-thread call_detected_provider read in NotificationWorker and mark suppressed Meeting-started reminders as handled so they do not re-fire mid-meeting.
 6. Rename ActiveStream/active_streams (GLOSSARY Avoid term) to CallStream/call_streams (with clean exports).
 
+
+## Notes
+
+**2026-12-01T17:51:17Z**
+
+Verified 94c3707: Standards & Spec pass. Observed vs eligible streams + set_ignore_list/reconcile_ignore_list, debounced-Call latch for Auto-Stop Countdown, Meeting auto-link ranking, plasma-pa/pavucontrol defaults, thread-safe NotificationWorker suppression, and CallStream/call_streams GLOSSARY rename verified. ./scripts/check.sh --mock passed (224 pytest, 33 cargo mock tests, ruff/mypy clean; real-audio skipped on host without libpipewire-0.3-dev).
