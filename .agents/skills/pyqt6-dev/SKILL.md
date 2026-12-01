@@ -14,9 +14,9 @@ This skill provides expert patterns for building robust, responsive, and high-DP
 Use this workflow to implement background tasks like file processing, API calls, or database operations without freezing the GUI.
 
 1.  **Define Worker:** Create a subclass of `QThread`.
-2.  **Define Signals:** Use `pyqtSignal` for results (`finished`), progress (`progress`), or errors (`error`).
-3.  **Implement `run()`:** Always wrap logic in a `try-except` block.
-4.  **Connect Signals:** In the main thread, connect signals to UI slots *before* starting.
+2.  **Define Signals:** Use `pyqtSignal` for results (e.g. `result_ready`), `error`, and an unconditional `done` signal emitted from `finally` (avoid naming a custom signal `finished`, which shadows `QThread.finished`).
+3.  **Implement `run()`:** Always wrap logic in `try / except / finally`, check cooperative cancellation (`requestInterruption()`), and emit `done` in `finally`.
+4.  **Connect Signals:** In the main thread, connect signals to UI slots *before* starting, and retain worker references until `done` fires.
 
 See [threading.md](references/threading.md) for detailed implementation patterns and safety rules.
 

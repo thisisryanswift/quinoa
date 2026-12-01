@@ -8,9 +8,10 @@ This is the pattern primarily used in this project. Define a class that inherits
 from PyQt6.QtCore import QThread, pyqtSignal
 
 class MyWorker(QThread):
-    finished = pyqtSignal(object)
+    result_ready = pyqtSignal(object)
     error = pyqtSignal(str)
     progress = pyqtSignal(int)
+    done = pyqtSignal()  # Unconditional terminal signal; avoids shadowing QThread.finished
 
     def __init__(self, data):
         super().__init__()
@@ -20,9 +21,11 @@ class MyWorker(QThread):
         try:
             # Perform long-running task
             result = self.do_work(self.data)
-            self.finished.emit(result)
+            self.result_ready.emit(result)
         except Exception as e:
             self.error.emit(str(e))
+        finally:
+            self.done.emit()
 
     def do_work(self, data):
         # Implementation...
