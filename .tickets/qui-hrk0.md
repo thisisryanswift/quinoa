@@ -1,6 +1,6 @@
 ---
 id: qui-hrk0
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-01T16:00:15Z
@@ -39,3 +39,9 @@ Quinoa currently requires manual device babysitting (breaking across Bluetooth A
 - Markdown/MCP export — deferred to a follow-up pass.
 - Removing existing working features (folders, trim view, waveform, File Search chat).
 
+
+## Notes
+
+**2026-12-01T17:20:57Z**
+
+Whole-spec verification passed on main (1a3eab0): all 5 child slices merged and closed (qui-ak04, qui-01tf, qui-f6ep, qui-keb0, qui-ode8). ./scripts/check.sh --mock green: ruff format/check (74 files), mypy (74 files), pytest (215 passed), cargo fmt/check/test mock (28 passed), bash -n, desktop-file-validate. Note: real-audio PipeWire Cargo checks skipped on this host (libpipewire-0.3-dev not installed); run ./scripts/check.sh on a PipeWire-dev host for final real-audio compile/runtime check.
