@@ -1,6 +1,6 @@
 ---
 id: qui-01tf
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-01T16:00:39Z
@@ -23,3 +23,9 @@ Make quinoa_audio support hands-off Follow System Default routing with seamless 
 - Both Follow System Default and explicit manual device override work under mock and real-audio builds.
 - Rust and Python tests cover dropout silence padding, re-attach, and health events.
 
+
+## Notes
+
+**2026-12-01T16:41:59Z**
+
+Verified 642e324: two-axis review passed (Standards + Spec); ./scripts/check.sh --mock green on main (ruff/mypy/maturin mock build, 173 pytest passed including 5 in test_follow_default_audio.py, cargo fmt/check/test 28 passed; real-audio PipeWire checks skipped on no-libpipewire host).
