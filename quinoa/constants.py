@@ -49,6 +49,12 @@ DEFAULT_CALL_IGNORE_LIST: tuple[str, ...] = (
     "nerd-dictation",
     "voxtype",
     "speech-dispatcher",
+    "plasma-pa",
+    "pavucontrol",
+    "pavucontrol-qt",
+    "pulseaudio volume control",
+    "peak detect",
+    "peak-detect",
 )
 
 # Storage

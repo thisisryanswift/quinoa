@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from quinoa.audio.call_controller import (
+    ActiveStream,
     CallController,
     CallState,
+    CallStream,
     MeetingLink,
     resolve_meeting_link,
 )
@@ -174,7 +176,47 @@ def test_call_ignore_list_filters_default_apps() -> None:
 
     assert controller.state is CallState.IDLE
     assert not controller.is_call_detected()
+    assert controller.snapshot().call_streams == ()
     assert controller.snapshot().active_streams == ()
+
+
+def test_call_ignore_list_filters_volume_mixers_and_peak_monitors_case_insensitively() -> None:
+    """Default Call Ignore List excludes plasma-pa, pavucontrol, and peak-monitor streams."""
+    clock = FakeClock()
+    controller = CallController(config_store=InMemoryConfig(), monotonic_clock=clock)
+
+    controller.handle_stream_events(
+        [
+            FakeStreamEvent(
+                type_="stream_started",
+                stream_id=22,
+                application_name="PLASMA-PA",
+                node_name="plasma-pa",
+                media_name="Peak detect",
+            ),
+            FakeStreamEvent(
+                type_="stream_started",
+                stream_id=23,
+                application_name="PulseAudio Volume Control",
+                node_name="pavucontrol",
+                media_name="Peak detect",
+            ),
+            FakeStreamEvent(
+                type_="stream_started",
+                stream_id=24,
+                application_name="Mixer Widget",
+                node_name="mixer",
+                media_name="PEAK DETECT",
+            ),
+        ]
+    )
+    clock.advance(5.0)
+    snap = controller.tick()
+
+    assert snap.state is CallState.IDLE
+    assert not controller.is_call_detected()
+    assert snap.call_streams == ()
+    assert ActiveStream is CallStream
 
 
 def test_call_ignore_list_persists_user_additions_and_removals() -> None:
@@ -213,6 +255,56 @@ def test_call_ignore_list_persists_user_additions_and_removals() -> None:
     clock.advance(3.0)
     reloaded.tick()
     assert reloaded.state is CallState.CALL_ACTIVE
+
+
+def test_set_ignore_list_and_reconcile_reevaluate_observed_streams() -> None:
+    """Editing the Call Ignore List immediately clears newly-ignored Calls and surfaces un-ignored ones."""
+    clock = FakeClock()
+    cfg = InMemoryConfig()
+    controller = CallController(config_store=cfg, monotonic_clock=clock)
+
+    # Start an active Call from Audacity.
+    controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_started", stream_id=35, application_name="Audacity")]
+    )
+    clock.advance(3.0)
+    snap = controller.tick()
+    assert snap.state is CallState.CALL_ACTIVE
+    assert snap.should_prompt
+
+    # Settings replaces the Call Ignore List to include Audacity -> active Call clears immediately.
+    snap = controller.set_ignore_list(["OBS", "audacity"])
+    assert snap.state is CallState.IDLE
+    assert not snap.should_prompt
+    assert not snap.call_active
+    assert snap.call_streams == ()
+
+    # Stream 35 is STILL open; removing Audacity from the ignore list surfaces it again.
+    snap = controller.set_ignore_list(["OBS"])
+    assert snap.state is CallState.DEBOUNCING
+    assert len(snap.call_streams) == 1
+    assert snap.call_streams[0].stream_id == 35
+    clock.advance(3.0)
+    snap = controller.tick()
+    assert snap.state is CallState.CALL_ACTIVE
+    assert snap.should_prompt
+
+    # External config mutation (e.g. SettingsDialog writing config directly) + reconcile_ignore_list().
+    cfg.set("call_ignore_list", ["Audacity"])
+    snap = controller.reconcile_ignore_list()
+    assert snap.state is CallState.IDLE
+    assert not snap.should_prompt
+
+    # If the observed stream closes while ignored, un-ignoring later must NOT resurrect it.
+    controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_ended", stream_id=35, application_name="Audacity")]
+    )
+    cfg.set("call_ignore_list", [])
+    snap = controller.reconcile_ignore_list()
+    clock.advance(5.0)
+    snap = controller.tick()
+    assert snap.state is CallState.IDLE
+    assert snap.call_streams == ()
 
 
 def test_dismiss_prompt_lasts_for_current_call_and_resets_on_new_call() -> None:
@@ -361,6 +453,61 @@ def test_zero_friction_meeting_autolink_prefers_unlinked_in_progress_meeting() -
     assert result.title == "Unlinked Sync"
 
 
+def test_zero_friction_meeting_autolink_prefers_imminent_meeting_over_ending_in_progress() -> None:
+    """An imminent Meeting starting very soon (10:00 at 9:58) beats a 9:30-10:00 Meeting near its end."""
+    now = datetime(2026, 12, 1, 9, 58, 0, tzinfo=UTC)
+    ending_soon = {
+        "event_id": "evt-930",
+        "title": "9:30 Standup",
+        "start_time": datetime(2026, 12, 1, 9, 30, 0, tzinfo=UTC).isoformat(),
+        "end_time": datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC).isoformat(),
+        "hidden": 0,
+    }
+    imminent = {
+        "event_id": "evt-1000",
+        "title": "10:00 Planning",
+        "start_time": datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC).isoformat(),
+        "end_time": datetime(2026, 12, 1, 10, 30, 0, tzinfo=UTC).isoformat(),
+        "hidden": 0,
+    }
+
+    result = resolve_meeting_link([ending_soon, imminent], now=now)
+    assert not result.is_impromptu
+    assert result.event_id == "evt-1000"
+    assert result.title == "10:00 Planning"
+
+    # When no imminent Meeting is starting, the ongoing Meeting near its end still links.
+    only_ongoing = resolve_meeting_link([ending_soon], now=now)
+    assert not only_ongoing.is_impromptu
+    assert only_ongoing.event_id == "evt-930"
+
+
+def test_zero_friction_meeting_autolink_prefers_unlinked_imminent_over_already_linked_in_progress() -> (
+    None
+):
+    """An unlinked imminent Meeting beats an already-linked in-progress Meeting."""
+    now = datetime(2026, 12, 1, 15, 0, 0, tzinfo=UTC)
+    already_linked = {
+        "event_id": "evt-linked-ongoing",
+        "title": "Previous Sync",
+        "start_time": (now - timedelta(minutes=12)).isoformat(),
+        "end_time": (now + timedelta(minutes=18)).isoformat(),
+        "recording_id": "rec-already",
+    }
+    imminent_unlinked = {
+        "event_id": "evt-next",
+        "title": "Next Sync",
+        "start_time": (now + timedelta(minutes=8)).isoformat(),
+        "end_time": (now + timedelta(minutes=38)).isoformat(),
+        "recording_id": None,
+    }
+
+    result = resolve_meeting_link([already_linked, imminent_unlinked], now=now)
+    assert not result.is_impromptu
+    assert result.event_id == "evt-next"
+    assert result.title == "Next Sync"
+
+
 def test_auto_stop_countdown_triggers_after_fifteen_seconds() -> None:
     """Closing all non-ignored streams during a Recording starts a 15s Auto-Stop Countdown."""
     clock = FakeClock()
@@ -493,6 +640,127 @@ def test_keep_recording_cancels_auto_stop_countdown() -> None:
     assert auto_stop_calls == []
 
 
+def test_manual_recording_brief_mic_blip_never_arms_auto_stop() -> None:
+    """A brief mic blip (<3s) during a manual Recording must never arm Auto-Stop Countdown."""
+    clock = FakeClock()
+    auto_stop_calls: list[float] = []
+    controller = CallController(
+        config_store=InMemoryConfig(),
+        monotonic_clock=clock,
+        on_auto_stop=lambda: auto_stop_calls.append(clock()),
+    )
+
+    # Start a manual in-person Recording with no Call active.
+    snap = controller.set_recording_active(True)
+    assert snap.state is CallState.RECORDING
+    assert not snap.call_active
+
+    # Brief 2s mic blip appears and closes during the Recording.
+    controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_started", stream_id=71, application_name="Voice Memo")]
+    )
+    clock.advance(2.0)
+    snap = controller.tick()
+    assert snap.state is CallState.RECORDING
+    assert not snap.call_active
+
+    snap = controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_ended", stream_id=71, application_name="Voice Memo")]
+    )
+    assert snap.state is CallState.RECORDING
+    assert snap.auto_stop_remaining_seconds is None
+
+    clock.advance(30.0)
+    controller.tick()
+    assert controller.state is CallState.RECORDING
+    assert auto_stop_calls == []
+
+    # Also: starting Recording while a stream is still debouncing (<3s) and closing before 3s
+    # must not arm Auto-Stop Countdown.
+    controller.set_recording_active(False)
+    controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_started", stream_id=72, application_name="Voice Memo")]
+    )
+    clock.advance(1.0)
+    controller.tick()
+    assert controller.state is CallState.DEBOUNCING
+
+    controller.set_recording_active(True)
+    clock.advance(1.0)
+    controller.tick()
+    assert not controller.is_call_detected()
+
+    snap = controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_ended", stream_id=72, application_name="Voice Memo")]
+    )
+    assert snap.state is CallState.RECORDING
+    assert snap.auto_stop_remaining_seconds is None
+
+
+def test_manual_recording_debounced_call_arms_auto_stop_when_call_ends() -> None:
+    """A real Call (>=3s) starting during a manual Recording arms Auto-Stop when it ends."""
+    clock = FakeClock()
+    auto_stop_calls: list[float] = []
+    controller = CallController(
+        config_store=InMemoryConfig(),
+        monotonic_clock=clock,
+        on_auto_stop=lambda: auto_stop_calls.append(clock()),
+    )
+
+    controller.set_recording_active(True)
+    controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_started", stream_id=73, application_name="Google Chrome")]
+    )
+    clock.advance(2.9)
+    assert not controller.tick().call_active
+
+    clock.advance(0.1)
+    snap = controller.tick()
+    assert snap.state is CallState.RECORDING
+    assert snap.call_active
+
+    # Now that the Call was debounced, ending it arms the 15s Auto-Stop Countdown.
+    snap = controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_ended", stream_id=73, application_name="Google Chrome")]
+    )
+    assert snap.state is CallState.AUTO_STOP_COUNTDOWN
+    assert snap.auto_stop_remaining_seconds == 15.0
+
+    clock.advance(15.0)
+    controller.tick()
+    assert len(auto_stop_calls) == 1
+
+
+def test_recording_started_during_debounce_arms_auto_stop_after_debounce_completes() -> None:
+    """If Recording starts while a stream is debouncing and it completes 3s, ending it arms Auto-Stop."""
+    clock = FakeClock()
+    controller = CallController(config_store=InMemoryConfig(), monotonic_clock=clock)
+
+    controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_started", stream_id=74, application_name="Zoom")]
+    )
+    clock.advance(1.5)
+    controller.tick()
+    assert controller.state is CallState.DEBOUNCING
+
+    controller.set_recording_active(True)
+    assert controller.state is CallState.RECORDING
+    assert not controller.is_call_detected()
+
+    # Remaining 1.5s elapses during RECORDING -> debounced Call is now active.
+    clock.advance(1.5)
+    snap = controller.tick()
+    assert snap.state is CallState.RECORDING
+    assert snap.call_active
+
+    # Ending the Call now arms Auto-Stop Countdown.
+    snap = controller.handle_stream_events(
+        [FakeStreamEvent(type_="stream_ended", stream_id=74, application_name="Zoom")]
+    )
+    assert snap.state is CallState.AUTO_STOP_COUNTDOWN
+    assert snap.auto_stop_remaining_seconds == 15.0
+
+
 def test_notification_worker_keeps_pre_meeting_toast_and_suppresses_reminder_during_call(
     monkeypatch,
 ) -> None:
@@ -519,7 +787,8 @@ def test_notification_worker_keeps_pre_meeting_toast_and_suppresses_reminder_dur
         def get_todays_calendar_events(self) -> list[dict[str, str | None]]:
             return [upcoming_meeting, started_meeting]
 
-    monkeypatch.setattr(nw, "get_now", lambda: now)
+    current_now = now
+    monkeypatch.setattr(nw, "get_now", lambda: current_now)
     monkeypatch.setattr(nw, "config", InMemoryConfig())
 
     clock = FakeClock()
@@ -545,24 +814,33 @@ def test_notification_worker_keeps_pre_meeting_toast_and_suppresses_reminder_dur
 
     # Check notifications while Call is active:
     # - 5-min pre-meeting toast MUST still fire.
-    # - 'Meeting started' recording reminder MUST be suppressed.
+    # - 'Meeting started' recording reminder MUST be suppressed and marked handled.
     worker._check_notifications()
     assert len(upcoming_emitted) == 1
     assert "Upcoming Sync" in upcoming_emitted[0][0]
     assert reminders_emitted == []
 
-    # When the Call ends without recording, the reminder is no longer suppressed.
+    # When the Call ends mid-meeting, the already-suppressed reminder MUST NOT re-fire.
     controller.handle_stream_events(
         [FakeStreamEvent(type_="stream_ended", stream_id=80, application_name="Google Chrome")]
     )
     assert not controller.is_call_detected()
 
     worker._check_notifications()
-    assert reminders_emitted == [("evt-started", "Started Standup")]
+    assert reminders_emitted == []
+
+    # A future meeting whose reminder threshold had NOT elapsed during the earlier Call
+    # must NOT have been prematurely suppressed; once it starts + grace period with no Call,
+    # its reminder fires normally.
+    current_now = now + timedelta(minutes=7)
+    worker._check_notifications()
+    assert reminders_emitted == [("evt-upcoming", "Upcoming Sync")]
 
 
-def test_notification_worker_respects_call_detected_provider(monkeypatch) -> None:
-    """NotificationWorker also suppresses reminders when call_detected_provider returns True."""
+def test_notification_worker_uses_set_call_detected_without_cross_thread_provider_read(
+    monkeypatch,
+) -> None:
+    """NotificationWorker relies on thread-safe set_call_detected and never calls provider cross-thread."""
     from quinoa.calendar import notification_worker as nw
 
     now = datetime(2026, 12, 1, 10, 0, 0)
@@ -581,20 +859,30 @@ def test_notification_worker_respects_call_detected_provider(monkeypatch) -> Non
     monkeypatch.setattr(nw, "get_now", lambda: now)
     monkeypatch.setattr(nw, "config", InMemoryConfig())
 
-    call_active = True
+    provider_called = False
+
+    def _forbidden_provider() -> bool:
+        nonlocal provider_called
+        provider_called = True
+        return True
+
     worker = nw.NotificationWorker(
         FakeDb(),  # type: ignore[arg-type]
-        call_detected_provider=lambda: call_active,
+        call_detected_provider=_forbidden_provider,
     )
     reminders: list[tuple[str, str]] = []
     worker.recording_reminder.connect(lambda eid, t: reminders.append((eid, t)))
 
+    worker.set_call_detected(True)
     worker._check_notifications()
+    assert not provider_called
     assert reminders == []
 
-    call_active = False
+    # Ending the Call mid-meeting does not re-fire the suppressed reminder.
+    worker.set_call_detected(False)
     worker._check_notifications()
-    assert reminders == [("evt-provider", "Provider Sync")]
+    assert not provider_called
+    assert reminders == []
 
 
 def test_call_controller_polls_real_quinoa_audio_mock_monitor() -> None:
