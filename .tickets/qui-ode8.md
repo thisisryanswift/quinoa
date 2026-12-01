@@ -1,6 +1,6 @@
 ---
 id: qui-ode8
-status: open
+status: in_progress
 deps: [qui-01tf, qui-keb0]
 links: []
 created: 2026-12-01T16:00:39Z
