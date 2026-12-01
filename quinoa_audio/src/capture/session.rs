@@ -7,9 +7,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "real-audio")]
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8};
 
 use crate::capture::encoder::AudioEncoder;
+#[cfg(feature = "real-audio")]
+pub use crate::capture::recovery::{
+    build_mic_stream_properties, build_system_stream_properties, StreamCounters,
+};
+pub use crate::capture::recovery::{
+    sync_follow_system_default, MicRoutingMode, SilenceSendError, StreamCountersSnapshot,
+    TrackKind, TrackRecoveryController,
+};
 #[cfg(feature = "real-audio")]
 use crossbeam_channel::TrySendError;
 use crossbeam_channel::{bounded, Sender as AudioSender};
@@ -23,129 +31,24 @@ use pw::spa::param::format_utils;
 #[cfg(feature = "real-audio")]
 use pw::spa::pod::Pod;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrackKind {
-    Mic,
-    System,
-}
-
-impl TrackKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TrackKind::Mic => "mic",
-            TrackKind::System => "system",
-        }
-    }
-
-    #[cfg(not(feature = "real-audio"))]
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "mic" => Ok(TrackKind::Mic),
-            "system" => Ok(TrackKind::System),
-            other => Err(format!(
-                "Invalid track '{}': expected 'mic' or 'system'",
-                other
-            )),
-        }
+#[cfg(feature = "real-audio")]
+fn try_send_silence(
+    tx: &AudioSender<EncoderMessage>,
+    frames: usize,
+) -> Result<(), SilenceSendError> {
+    match tx.try_send(EncoderMessage::WriteSilence { frames }) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(SilenceSendError::Full),
+        Err(TrySendError::Disconnected(_)) => Err(SilenceSendError::Disconnected),
     }
 }
 
-/// Routing policy for the microphone track (ADR 0002).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MicRoutingMode {
-    /// Track PipeWire's current default source dynamically.
-    FollowSystemDefault,
-    /// Pin capture to an explicitly chosen microphone device ID.
-    Manual(String),
-}
-
-impl MicRoutingMode {
-    pub fn from_device_id(mic_device_id: Option<&str>) -> Self {
-        match mic_device_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => MicRoutingMode::Manual(id.to_string()),
-            None => MicRoutingMode::FollowSystemDefault,
-        }
-    }
-
-    pub fn is_follow_system_default(&self) -> bool {
-        matches!(self, MicRoutingMode::FollowSystemDefault)
-    }
-
-    pub fn target_object(&self) -> Option<&str> {
-        match self {
-            MicRoutingMode::FollowSystemDefault => None,
-            MicRoutingMode::Manual(id) => Some(id.as_str()),
-        }
-    }
-}
-
-/// Tracks connection health and drift-free silence padding for a single audio track
-/// across mid-Recording device dropouts and re-attaches.
-#[derive(Debug)]
-pub struct TrackRecoveryState {
-    sample_rate: u32,
-    connected: bool,
-    last_padded_at: Option<Instant>,
-    remainder_nanos: u128,
-}
-
-impl TrackRecoveryState {
-    pub fn new(sample_rate: u32) -> Self {
-        Self {
-            sample_rate,
-            connected: true,
-            last_padded_at: None,
-            remainder_nanos: 0,
-        }
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.connected
-    }
-
-    /// Transition to disconnected. Returns `true` if the state changed.
-    pub fn mark_disconnected(&mut self, now: Instant) -> bool {
-        if !self.connected {
-            return false;
-        }
-        self.connected = false;
-        self.last_padded_at = Some(now);
-        self.remainder_nanos = 0;
-        true
-    }
-
-    /// Compute and consume the number of silence frames to write for the elapsed
-    /// gap since the last tick. When paused, advances the clock without emitting
-    /// silence frames.
-    pub fn take_silence_frames(&mut self, now: Instant, is_paused: bool) -> usize {
-        if self.connected {
-            return 0;
-        }
-        let last = self.last_padded_at.replace(now).unwrap_or(now);
-        if is_paused {
-            return 0;
-        }
-        let elapsed_nanos = now.saturating_duration_since(last).as_nanos();
-        let total = elapsed_nanos
-            .saturating_mul(self.sample_rate as u128)
-            .saturating_add(self.remainder_nanos);
-        let frames = total / 1_000_000_000;
-        self.remainder_nanos = total % 1_000_000_000;
-        frames as usize
-    }
-
-    /// Transition back to connected. Returns `(changed, flush_silence_frames)` where
-    /// `flush_silence_frames` covers any remaining sub-tick gap before real audio resumes.
-    pub fn mark_connected(&mut self, now: Instant, is_paused: bool) -> (bool, usize) {
-        if self.connected {
-            return (false, 0);
-        }
-        let flush_frames = self.take_silence_frames(now, is_paused);
-        self.connected = true;
-        self.last_padded_at = None;
-        self.remainder_nanos = 0;
-        (true, flush_frames)
-    }
+fn send_silence_blocking(
+    tx: &AudioSender<EncoderMessage>,
+    frames: usize,
+) -> Result<(), SilenceSendError> {
+    tx.send(EncoderMessage::WriteSilence { frames })
+        .map_err(|_| SilenceSendError::Disconnected)
 }
 
 #[derive(Clone, Debug)]
@@ -367,6 +270,8 @@ enum AudioCommand {
     Resume,
     SwitchMic(Option<String>),
     #[cfg(not(feature = "real-audio"))]
+    SimulateNextMicSwitchFailure,
+    #[cfg(not(feature = "real-audio"))]
     SimulateTrackDropout {
         track: TrackKind,
         reason: Option<String>,
@@ -483,8 +388,6 @@ impl RecordingSession {
     #[pyo3(signature = (new_device_id=None))]
     fn switch_mic(&self, new_device_id: Option<String>) -> PyResult<()> {
         let mode = MicRoutingMode::from_device_id(new_device_id.as_deref());
-        self.follow_system_default
-            .store(mode.is_follow_system_default(), Ordering::Release);
         if let Some(tx) = &self.command_tx {
             tx.send(AudioCommand::SwitchMic(
                 mode.target_object().map(str::to_string),
@@ -495,12 +398,28 @@ impl RecordingSession {
                     e
                 ))
             })?;
+            self.follow_system_default
+                .store(mode.is_follow_system_default(), Ordering::Release);
         }
         Ok(())
     }
 
     fn is_follow_system_default(&self) -> bool {
         self.follow_system_default.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(feature = "real-audio"))]
+    fn simulate_next_mic_switch_failure(&self) -> PyResult<()> {
+        if let Some(tx) = &self.command_tx {
+            tx.send(AudioCommand::SimulateNextMicSwitchFailure)
+                .map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "Failed to send simulate_next_mic_switch_failure command: {}",
+                        e
+                    ))
+                })?;
+        }
+        Ok(())
     }
 
     #[cfg(not(feature = "real-audio"))]
@@ -627,8 +546,9 @@ fn run_mock_audio_thread(
     };
     let mut active_sys_device = "mock_speaker_1.monitor".to_string();
 
-    let mut mic_recovery = TrackRecoveryState::new(config.sample_rate);
-    let mut sys_recovery = TrackRecoveryState::new(config.sample_rate);
+    let mut mic_recovery = TrackRecoveryController::new(config.sample_rate);
+    let mut sys_recovery = TrackRecoveryController::new(config.sample_rate);
+    let mut fail_next_mic_switch = false;
 
     let _ = event_tx.send(InternalAudioEvent::Started);
     let _ = event_tx.send(InternalAudioEvent::TrackConnected {
@@ -670,72 +590,134 @@ fn run_mock_audio_thread(
             .map_err(|e| format!("Failed to write mock audio frames: {}", e))
     };
 
+    let flush_connected_up_to = |now: Instant,
+                                 last_tick: &mut Instant,
+                                 is_paused: bool,
+                                 mic_recovery: &TrackRecoveryController,
+                                 sys_recovery: &TrackRecoveryController,
+                                 mic_rem: &mut u128,
+                                 sys_rem: &mut u128|
+     -> Result<(), String> {
+        let elapsed_nanos = now.saturating_duration_since(*last_tick).as_nanos();
+        *last_tick = now;
+        if is_paused || elapsed_nanos == 0 {
+            return Ok(());
+        }
+        if mic_recovery.is_connected() {
+            write_connected_frames(
+                &mic_worker,
+                elapsed_nanos,
+                mic_rem,
+                config.sample_rate,
+                config.mic_channels,
+                1200,
+            )?;
+        }
+        if let Some(ref sys) = sys_worker {
+            if sys_recovery.is_connected() {
+                write_connected_frames(
+                    sys,
+                    elapsed_nanos,
+                    sys_rem,
+                    config.sample_rate,
+                    config.system_channels,
+                    2400,
+                )?;
+            }
+        }
+        Ok(())
+    };
+
     let loop_result: Result<(), String> = loop {
         match command_rx.recv_timeout(tick_duration) {
             Ok(AudioCommand::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // Flush any pending silence up to stop time so WAV duration matches wall clock.
+                // Flush any connected frames and pending silence up to stop time so
+                // WAV duration matches wall clock on both tracks.
                 let now = Instant::now();
-                if !mic_recovery.is_connected() {
-                    let frames = mic_recovery.take_silence_frames(now, is_paused);
-                    if frames > 0 {
-                        let _ = mic_worker.tx.send(EncoderMessage::WriteSilence { frames });
-                    }
-                }
+                let _ = flush_connected_up_to(
+                    now,
+                    &mut last_tick,
+                    is_paused,
+                    &mic_recovery,
+                    &sys_recovery,
+                    &mut mic_connected_rem_nanos,
+                    &mut sys_connected_rem_nanos,
+                );
+                let _ = mic_recovery
+                    .on_stop(now, is_paused, |f| send_silence_blocking(&mic_worker.tx, f));
                 if let Some(ref sys) = sys_worker {
-                    if !sys_recovery.is_connected() {
-                        let frames = sys_recovery.take_silence_frames(now, is_paused);
-                        if frames > 0 {
-                            let _ = sys.tx.send(EncoderMessage::WriteSilence { frames });
-                        }
-                    }
+                    let _ =
+                        sys_recovery.on_stop(now, is_paused, |f| send_silence_blocking(&sys.tx, f));
                 }
                 break Ok(());
             }
             Ok(AudioCommand::Pause) => {
                 let now = Instant::now();
-                if !mic_recovery.is_connected() {
-                    let frames = mic_recovery.take_silence_frames(now, is_paused);
-                    if frames > 0 {
-                        let _ = mic_worker.tx.send(EncoderMessage::WriteSilence { frames });
-                    }
+                if let Err(e) = flush_connected_up_to(
+                    now,
+                    &mut last_tick,
+                    is_paused,
+                    &mic_recovery,
+                    &sys_recovery,
+                    &mut mic_connected_rem_nanos,
+                    &mut sys_connected_rem_nanos,
+                ) {
+                    break Err(e);
                 }
+                let _ = mic_recovery.on_pause(now, |f| send_silence_blocking(&mic_worker.tx, f));
                 if let Some(ref sys) = sys_worker {
-                    if !sys_recovery.is_connected() {
-                        let frames = sys_recovery.take_silence_frames(now, is_paused);
-                        if frames > 0 {
-                            let _ = sys.tx.send(EncoderMessage::WriteSilence { frames });
-                        }
-                    }
+                    let _ = sys_recovery.on_pause(now, |f| send_silence_blocking(&sys.tx, f));
                 }
                 is_paused = true;
-                last_tick = now;
                 let _ = event_tx.send(InternalAudioEvent::Paused);
             }
             Ok(AudioCommand::Resume) => {
                 let now = Instant::now();
-                let _ = mic_recovery.take_silence_frames(now, true);
-                let _ = sys_recovery.take_silence_frames(now, true);
+                mic_recovery.on_resume(now);
+                sys_recovery.on_resume(now);
                 is_paused = false;
                 last_tick = now;
                 let _ = event_tx.send(InternalAudioEvent::Resumed);
             }
+            Ok(AudioCommand::SimulateNextMicSwitchFailure) => {
+                fail_next_mic_switch = true;
+            }
             Ok(AudioCommand::SwitchMic(new_id)) => {
-                mic_routing = MicRoutingMode::from_device_id(new_id.as_deref());
-                follow_system_default
-                    .store(mic_routing.is_follow_system_default(), Ordering::Release);
-                active_mic_device = match &mic_routing {
-                    MicRoutingMode::FollowSystemDefault => "mock_mic_1".to_string(),
-                    MicRoutingMode::Manual(id) => id.clone(),
-                };
-                let _ = event_tx.send(InternalAudioEvent::MicSwitched(
-                    mic_routing.target_object().map(str::to_string),
-                ));
+                if fail_next_mic_switch {
+                    fail_next_mic_switch = false;
+                    sync_follow_system_default(&mic_routing, &follow_system_default);
+                    let _ = event_tx.send(InternalAudioEvent::MicSwitchFailed {
+                        requested: new_id.unwrap_or_else(|| "default".to_string()),
+                        fallback: mic_routing.target_object().map(str::to_string),
+                    });
+                } else {
+                    mic_routing = MicRoutingMode::from_device_id(new_id.as_deref());
+                    sync_follow_system_default(&mic_routing, &follow_system_default);
+                    active_mic_device = match &mic_routing {
+                        MicRoutingMode::FollowSystemDefault => "mock_mic_1".to_string(),
+                        MicRoutingMode::Manual(id) => id.clone(),
+                    };
+                    let _ = event_tx.send(InternalAudioEvent::MicSwitched(
+                        mic_routing.target_object().map(str::to_string),
+                    ));
+                }
             }
             Ok(AudioCommand::SimulateTrackDropout { track, reason }) => {
                 let now = Instant::now();
+                if let Err(e) = flush_connected_up_to(
+                    now,
+                    &mut last_tick,
+                    is_paused,
+                    &mic_recovery,
+                    &sys_recovery,
+                    &mut mic_connected_rem_nanos,
+                    &mut sys_connected_rem_nanos,
+                ) {
+                    break Err(e);
+                }
                 match track {
                     TrackKind::Mic => {
-                        if mic_recovery.mark_disconnected(now) {
+                        if mic_recovery.on_stream_disconnected(now) {
                             let _ = event_tx.send(InternalAudioEvent::TrackDisconnected {
                                 track: TrackKind::Mic,
                                 device_id: Some(active_mic_device.clone()),
@@ -744,7 +726,7 @@ fn run_mock_audio_thread(
                         }
                     }
                     TrackKind::System => {
-                        if sys_worker.is_some() && sys_recovery.mark_disconnected(now) {
+                        if sys_worker.is_some() && sys_recovery.on_stream_disconnected(now) {
                             let _ = event_tx.send(InternalAudioEvent::TrackDisconnected {
                                 track: TrackKind::System,
                                 device_id: Some(active_sys_device.clone()),
@@ -756,6 +738,17 @@ fn run_mock_audio_thread(
             }
             Ok(AudioCommand::SimulateTrackReattach { track, device_id }) => {
                 let now = Instant::now();
+                if let Err(e) = flush_connected_up_to(
+                    now,
+                    &mut last_tick,
+                    is_paused,
+                    &mic_recovery,
+                    &sys_recovery,
+                    &mut mic_connected_rem_nanos,
+                    &mut sys_connected_rem_nanos,
+                ) {
+                    break Err(e);
+                }
                 match track {
                     TrackKind::Mic => {
                         if let Some(id) = device_id {
@@ -763,20 +756,19 @@ fn run_mock_audio_thread(
                                 active_mic_device = id;
                             }
                         }
-                        let (reattached, flush_frames) =
-                            mic_recovery.mark_connected(now, is_paused);
-                        if flush_frames > 0 {
-                            if let Err(e) = mic_worker.tx.send(EncoderMessage::WriteSilence {
-                                frames: flush_frames,
-                            }) {
-                                break Err(format!("Failed to flush mic silence: {}", e));
+                        match mic_recovery.on_stream_connected(now, is_paused, |f| {
+                            send_silence_blocking(&mic_worker.tx, f)
+                        }) {
+                            Ok((true, _)) => {
+                                let _ = event_tx.send(InternalAudioEvent::TrackConnected {
+                                    track: TrackKind::Mic,
+                                    device_id: Some(active_mic_device.clone()),
+                                });
                             }
-                        }
-                        if reattached {
-                            let _ = event_tx.send(InternalAudioEvent::TrackConnected {
-                                track: TrackKind::Mic,
-                                device_id: Some(active_mic_device.clone()),
-                            });
+                            Ok((false, _)) => {}
+                            Err(_) => {
+                                break Err("Failed to flush mic silence".to_string());
+                            }
                         }
                     }
                     TrackKind::System => {
@@ -784,20 +776,19 @@ fn run_mock_audio_thread(
                             if let Some(id) = device_id {
                                 active_sys_device = id;
                             }
-                            let (reattached, flush_frames) =
-                                sys_recovery.mark_connected(now, is_paused);
-                            if flush_frames > 0 {
-                                if let Err(e) = sys.tx.send(EncoderMessage::WriteSilence {
-                                    frames: flush_frames,
-                                }) {
-                                    break Err(format!("Failed to flush system silence: {}", e));
+                            match sys_recovery.on_stream_connected(now, is_paused, |f| {
+                                send_silence_blocking(&sys.tx, f)
+                            }) {
+                                Ok((true, _)) => {
+                                    let _ = event_tx.send(InternalAudioEvent::TrackConnected {
+                                        track: TrackKind::System,
+                                        device_id: Some(active_sys_device.clone()),
+                                    });
                                 }
-                            }
-                            if reattached {
-                                let _ = event_tx.send(InternalAudioEvent::TrackConnected {
-                                    track: TrackKind::System,
-                                    device_id: Some(active_sys_device.clone()),
-                                });
+                                Ok((false, _)) => {}
+                                Err(_) => {
+                                    break Err("Failed to flush system silence".to_string());
+                                }
                             }
                         }
                     }
@@ -825,57 +816,36 @@ fn run_mock_audio_thread(
             },
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
-                let elapsed_nanos = now.saturating_duration_since(last_tick).as_nanos();
-                last_tick = now;
+                if let Err(e) = flush_connected_up_to(
+                    now,
+                    &mut last_tick,
+                    is_paused,
+                    &mic_recovery,
+                    &sys_recovery,
+                    &mut mic_connected_rem_nanos,
+                    &mut sys_connected_rem_nanos,
+                ) {
+                    break Err(e);
+                }
 
-                if !is_paused {
-                    if mic_recovery.is_connected() {
-                        if let Err(e) = write_connected_frames(
-                            &mic_worker,
-                            elapsed_nanos,
-                            &mut mic_connected_rem_nanos,
-                            config.sample_rate,
-                            config.mic_channels,
-                            1200,
-                        ) {
-                            break Err(e);
-                        }
-                    } else {
-                        let frames = mic_recovery.take_silence_frames(now, false);
-                        if frames > 0 {
-                            if let Err(e) =
-                                mic_worker.tx.send(EncoderMessage::WriteSilence { frames })
-                            {
-                                break Err(format!("Failed to pad mic silence: {}", e));
-                            }
-                        }
-                    }
+                let mic_tick =
+                    mic_recovery.on_tick(now, is_paused, StreamCountersSnapshot::default(), |f| {
+                        send_silence_blocking(&mic_worker.tx, f)
+                    });
+                if mic_tick.channel_disconnected {
+                    break Err("Failed to pad mic silence".to_string());
+                }
 
-                    if let Some(ref sys) = sys_worker {
-                        if sys_recovery.is_connected() {
-                            if let Err(e) = write_connected_frames(
-                                sys,
-                                elapsed_nanos,
-                                &mut sys_connected_rem_nanos,
-                                config.sample_rate,
-                                config.system_channels,
-                                2400,
-                            ) {
-                                break Err(e);
-                            }
-                        } else {
-                            let frames = sys_recovery.take_silence_frames(now, false);
-                            if frames > 0 {
-                                if let Err(e) = sys.tx.send(EncoderMessage::WriteSilence { frames })
-                                {
-                                    break Err(format!("Failed to pad system silence: {}", e));
-                                }
-                            }
-                        }
+                if let Some(ref sys) = sys_worker {
+                    let sys_tick = sys_recovery.on_tick(
+                        now,
+                        is_paused,
+                        StreamCountersSnapshot::default(),
+                        |f| send_silence_blocking(&sys.tx, f),
+                    );
+                    if sys_tick.channel_disconnected {
+                        break Err("Failed to pad system silence".to_string());
                     }
-                } else {
-                    let _ = mic_recovery.take_silence_frames(now, true);
-                    let _ = sys_recovery.take_silence_frames(now, true);
                 }
 
                 let mic_level = if !is_paused && mic_recovery.is_connected() {
@@ -975,79 +945,6 @@ pub fn start_recording_impl(config: RecordingConfig) -> PyResult<RecordingSessio
         pending_events: Vec::new(),
         follow_system_default,
     })
-}
-
-#[cfg(feature = "real-audio")]
-struct StreamCounters {
-    corrupted: AtomicUsize,
-    unmapped: AtomicUsize,
-    misaligned: AtomicUsize,
-    dropped: AtomicUsize,
-    switch_gaps: AtomicUsize,
-}
-
-#[cfg(feature = "real-audio")]
-#[derive(Debug)]
-struct StreamCountersSnapshot {
-    corrupted: usize,
-    unmapped: usize,
-    misaligned: usize,
-    dropped: usize,
-    switch_gaps: usize,
-}
-
-#[cfg(feature = "real-audio")]
-impl StreamCountersSnapshot {
-    fn has_loss(&self) -> bool {
-        self.corrupted > 0
-            || self.unmapped > 0
-            || self.misaligned > 0
-            || self.dropped > 0
-            || self.switch_gaps > 0
-    }
-}
-
-#[cfg(feature = "real-audio")]
-impl StreamCounters {
-    fn new() -> Self {
-        Self {
-            corrupted: AtomicUsize::new(0),
-            unmapped: AtomicUsize::new(0),
-            misaligned: AtomicUsize::new(0),
-            dropped: AtomicUsize::new(0),
-            switch_gaps: AtomicUsize::new(0),
-        }
-    }
-
-    fn record_corrupted(&self, n: usize) {
-        self.corrupted.fetch_add(n, Ordering::Release);
-    }
-
-    fn record_unmapped(&self, n: usize) {
-        self.unmapped.fetch_add(n, Ordering::Release);
-    }
-
-    fn record_misaligned(&self, n: usize) {
-        self.misaligned.fetch_add(n, Ordering::Release);
-    }
-
-    fn record_dropped(&self, n: usize) {
-        self.dropped.fetch_add(n, Ordering::Release);
-    }
-
-    fn record_switch_gap(&self, n: usize) {
-        self.switch_gaps.fetch_add(n, Ordering::Release);
-    }
-
-    fn take_delta(&self) -> StreamCountersSnapshot {
-        StreamCountersSnapshot {
-            corrupted: self.corrupted.swap(0, Ordering::Acquire),
-            unmapped: self.unmapped.swap(0, Ordering::Acquire),
-            misaligned: self.misaligned.swap(0, Ordering::Acquire),
-            dropped: self.dropped.swap(0, Ordering::Acquire),
-            switch_gaps: self.switch_gaps.swap(0, Ordering::Acquire),
-        }
-    }
 }
 
 #[cfg(feature = "real-audio")]
@@ -1278,6 +1175,10 @@ struct StreamUserData {
     levels: Arc<SharedLevels>,
     is_mic: bool,
     is_paused: Arc<AtomicBool>,
+    silence_gate: Arc<AtomicBool>,
+    recovery: Arc<Mutex<TrackRecoveryController>>,
+    event_tx: Option<StdSender<InternalAudioEvent>>,
+    device_id: Option<String>,
 }
 
 #[cfg(feature = "real-audio")]
@@ -1304,6 +1205,10 @@ impl Default for StreamUserData {
             }),
             is_mic: false,
             is_paused: Arc::new(AtomicBool::new(false)),
+            silence_gate: Arc::new(AtomicBool::new(false)),
+            recovery: Arc::new(Mutex::new(TrackRecoveryController::new(48_000))),
+            event_tx: None,
+            device_id: None,
         }
     }
 }
@@ -1334,6 +1239,7 @@ struct AudioStream {
 }
 
 #[cfg(feature = "real-audio")]
+#[allow(clippy::too_many_arguments)]
 fn create_stream(
     core: pw::core::CoreRc,
     name: &str,
@@ -1343,6 +1249,9 @@ fn create_stream(
     is_mic: bool,
     is_paused: Arc<AtomicBool>,
     expected_format: (u32, u16),
+    recovery: Arc<Mutex<TrackRecoveryController>>,
+    event_tx: StdSender<InternalAudioEvent>,
+    device_id: Option<String>,
 ) -> Result<AudioStream, String> {
     use std::mem;
 
@@ -1355,6 +1264,10 @@ fn create_stream(
     let format_error = Arc::new(AtomicBool::new(false));
     let format_accepted = Arc::new(AtomicBool::new(false));
     let stream_state = Arc::new(AtomicU8::new(STREAM_STATE_CONNECTING));
+    let silence_gate = recovery
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .silence_gate();
 
     let user_data = StreamUserData {
         format: Default::default(),
@@ -1372,33 +1285,95 @@ fn create_stream(
         levels,
         is_mic,
         is_paused,
+        silence_gate,
+        recovery,
+        event_tx: Some(event_tx),
+        device_id,
     };
 
     let listener = stream
         .add_local_listener_with_user_data(user_data)
-        .state_changed(|_, user_data, old, new| match new {
-            pw::stream::StreamState::Streaming => {
-                user_data
-                    .stream_state
-                    .store(STREAM_STATE_STREAMING, Ordering::Release);
-            }
-            pw::stream::StreamState::Error(_) => {
-                user_data
-                    .stream_state
-                    .store(STREAM_STATE_ERROR, Ordering::Release);
-            }
-            pw::stream::StreamState::Unconnected | pw::stream::StreamState::Paused => {
-                if matches!(old, pw::stream::StreamState::Streaming) {
+        .state_changed(|_, user_data, old, new| {
+            let now = Instant::now();
+            let paused = user_data.is_paused.load(Ordering::Acquire);
+            let is_live = user_data.ready.load(Ordering::Acquire);
+            let track = if user_data.is_mic {
+                TrackKind::Mic
+            } else {
+                TrackKind::System
+            };
+
+            match new {
+                pw::stream::StreamState::Streaming => {
                     user_data
                         .stream_state
-                        .store(STREAM_STATE_DISCONNECTED, Ordering::Release);
+                        .store(STREAM_STATE_STREAMING, Ordering::Release);
+                    if is_live {
+                        if let Some(ref tx) = user_data.encoder_tx {
+                            let mut rec =
+                                user_data.recovery.lock().unwrap_or_else(|e| e.into_inner());
+                            match rec.on_stream_connected(now, paused, |frames| {
+                                try_send_silence(tx, frames)
+                            }) {
+                                Ok((true, _)) => {
+                                    if let Some(ref ev_tx) = user_data.event_tx {
+                                        let _ = ev_tx.send(InternalAudioEvent::TrackConnected {
+                                            track,
+                                            device_id: user_data.device_id.clone(),
+                                        });
+                                    }
+                                }
+                                Ok((false, _)) | Err(SilenceSendError::Full) => {}
+                                Err(SilenceSendError::Disconnected) => {
+                                    user_data.failed.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            pw::stream::StreamState::Connecting => {
-                if matches!(old, pw::stream::StreamState::Streaming) {
+                pw::stream::StreamState::Error(msg) => {
                     user_data
                         .stream_state
-                        .store(STREAM_STATE_DISCONNECTED, Ordering::Release);
+                        .store(STREAM_STATE_ERROR, Ordering::Release);
+                    if is_live {
+                        let mut rec = user_data.recovery.lock().unwrap_or_else(|e| e.into_inner());
+                        if rec.on_stream_disconnected(now) {
+                            if let Some(ref ev_tx) = user_data.event_tx {
+                                let _ = ev_tx.send(InternalAudioEvent::TrackDisconnected {
+                                    track,
+                                    device_id: user_data.device_id.clone(),
+                                    reason: Some(msg.to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+                pw::stream::StreamState::Unconnected
+                | pw::stream::StreamState::Paused
+                | pw::stream::StreamState::Connecting => {
+                    if matches!(old, pw::stream::StreamState::Streaming) {
+                        user_data
+                            .stream_state
+                            .store(STREAM_STATE_DISCONNECTED, Ordering::Release);
+                        if is_live {
+                            let mut rec =
+                                user_data.recovery.lock().unwrap_or_else(|e| e.into_inner());
+                            if rec.on_stream_disconnected(now) {
+                                let reason = if user_data.is_mic {
+                                    "microphone stream disconnected"
+                                } else {
+                                    "system audio stream disconnected"
+                                };
+                                if let Some(ref ev_tx) = user_data.event_tx {
+                                    let _ = ev_tx.send(InternalAudioEvent::TrackDisconnected {
+                                        track,
+                                        device_id: user_data.device_id.clone(),
+                                        reason: Some(reason.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         })
@@ -1558,25 +1533,32 @@ fn create_stream(
             }
 
             // If this stream is not yet marked ready (e.g. a pending mic switch
-            // whose encoder has not been accepted), return before touching the
-            // shared buffer pool so the live old stream is not starved and no
-            // false drop is recorded.
-            if !user_data.ready.load(Ordering::Acquire) {
+            // whose encoder has not been accepted) or the track's silence gate
+            // is closed while dropout silence is being flushed, return before
+            // touching the shared buffer pool so resumed live audio never lands
+            // ahead of silence padding and no false drop is recorded.
+            if !user_data.ready.load(Ordering::Acquire)
+                || user_data.silence_gate.load(Ordering::Acquire)
+            {
                 return;
             }
 
+            let channels = user_data.expected_format.1.max(1) as usize;
+            let n_frames = n_samples / channels;
+
             // Reuse a pre-allocated buffer. If the pool is empty or the chunk is
-            // larger than expected, treat it as a payload drop.
+            // larger than expected, record the dropped frame count so the recovery
+            // loop pads matching silence and prevents silent track drift.
             let mut local_buffer = match user_data.buffer_pool.pop() {
                 Some(b) => b,
                 None => {
-                    counters.record_dropped(1);
+                    counters.record_dropped_frames(n_frames);
                     return;
                 }
             };
             if n_samples > local_buffer.capacity() {
                 let _ = user_data.buffer_pool.push(local_buffer);
-                counters.record_dropped(1);
+                counters.record_dropped_frames(n_frames);
                 return;
             }
             local_buffer.clear();
@@ -1614,7 +1596,7 @@ fn create_stream(
                         Err(TrySendError::Full(EncoderMessage::Write(buf)))
                         | Err(TrySendError::Disconnected(EncoderMessage::Write(buf))) => {
                             let _ = user_data.buffer_pool.push(buf);
-                            counters.record_dropped(1);
+                            counters.record_dropped_frames(n_frames);
                             return;
                         }
                         Err(_) => unreachable!(),
@@ -1696,6 +1678,16 @@ struct MicStreamState {
 }
 
 #[cfg(feature = "real-audio")]
+fn to_pw_properties(entries: Vec<(&'static str, String)>) -> pw::properties::PropertiesBox {
+    let mut props = pw::properties::PropertiesBox::new();
+    for (k, v) in entries {
+        props.insert(k, v);
+    }
+    props
+}
+
+#[cfg(feature = "real-audio")]
+#[allow(clippy::too_many_arguments)]
 fn create_mic_stream(
     core: pw::core::CoreRc,
     mic_id: Option<&str>,
@@ -1703,20 +1695,11 @@ fn create_mic_stream(
     levels: Arc<SharedLevels>,
     is_paused: Arc<AtomicBool>,
     expected_format: (u32, u16),
+    recovery: Arc<Mutex<TrackRecoveryController>>,
+    event_tx: StdSender<InternalAudioEvent>,
 ) -> Result<AudioStream, String> {
-    let props = match mic_id {
-        Some(id) => pw::properties::properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Communication",
-            "target.object" => id,
-        },
-        None => pw::properties::properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Communication",
-        },
-    };
+    let routing = MicRoutingMode::from_device_id(mic_id);
+    let props = to_pw_properties(build_mic_stream_properties(&routing, std::process::id()));
     create_stream(
         core,
         "quinoa-mic",
@@ -1726,23 +1709,24 @@ fn create_mic_stream(
         true,
         is_paused,
         expected_format,
+        recovery,
+        event_tx,
+        routing.target_object().map(str::to_string),
     )
 }
 
 #[cfg(feature = "real-audio")]
+#[allow(clippy::too_many_arguments)]
 fn create_system_stream(
     core: pw::core::CoreRc,
     worker: &EncoderWorkerHandle,
     levels: Arc<SharedLevels>,
     is_paused: Arc<AtomicBool>,
     expected_format: (u32, u16),
+    recovery: Arc<Mutex<TrackRecoveryController>>,
+    event_tx: StdSender<InternalAudioEvent>,
 ) -> Result<AudioStream, String> {
-    let props = pw::properties::properties! {
-        *pw::keys::MEDIA_TYPE => "Audio",
-        *pw::keys::MEDIA_CATEGORY => "Capture",
-        *pw::keys::MEDIA_ROLE => "Music",
-        *pw::keys::STREAM_CAPTURE_SINK => "true",
-    };
+    let props = to_pw_properties(build_system_stream_properties(std::process::id()));
     create_stream(
         core,
         "quinoa-sys",
@@ -1752,6 +1736,9 @@ fn create_system_stream(
         false,
         is_paused,
         expected_format,
+        recovery,
+        event_tx,
+        None,
     )
 }
 
@@ -1768,6 +1755,7 @@ fn assert_mic_handoff_seam(old_ready: Option<&AtomicBool>, new_ready: &AtomicBoo
 }
 
 #[cfg(feature = "real-audio")]
+#[allow(clippy::too_many_arguments)]
 fn process_pending_switch(
     mic_state: &Arc<Mutex<MicStreamState>>,
     core: &pw::core::CoreRc,
@@ -1775,6 +1763,7 @@ fn process_pending_switch(
     levels: Arc<SharedLevels>,
     is_paused: Arc<AtomicBool>,
     mic_expected: (u32, u16),
+    mic_recovery: &Arc<Mutex<TrackRecoveryController>>,
     event_tx: &StdSender<InternalAudioEvent>,
     follow_system_default: &Arc<AtomicBool>,
 ) {
@@ -1793,14 +1782,18 @@ fn process_pending_switch(
             levels.clone(),
             is_paused.clone(),
             mic_expected,
+            mic_recovery.clone(),
+            event_tx.clone(),
         ) {
             Ok(stream) => {
                 pending.stream = Some(stream);
                 pending.deadline = Instant::now() + Duration::from_secs(2);
             }
             Err(_) => {
-                // Stream creation failed. Keep the existing current stream live
-                // and report the switch failure with its device id as fallback.
+                // Stream creation failed. Keep the existing current stream live,
+                // revert follow_system_default to match the active routing, and
+                // report the switch failure with its device id as fallback.
+                sync_follow_system_default(&state.routing, follow_system_default);
                 let _ = event_tx.send(InternalAudioEvent::MicSwitchFailed {
                     requested: pending
                         .original_requested
@@ -1823,6 +1816,7 @@ fn process_pending_switch(
     // Worker failure or format error aborts this pending switch. The current
     // stream is intentionally retained and reported as the fallback.
     if mic_handle.failed.load(Ordering::Acquire) || stream.format_error.load(Ordering::Acquire) {
+        sync_follow_system_default(&state.routing, follow_system_default);
         let _ = event_tx.send(InternalAudioEvent::MicSwitchFailed {
             requested: pending
                 .original_requested
@@ -1848,7 +1842,16 @@ fn process_pending_switch(
         let new_id = pending.requested.clone();
         let new_stream = pending.stream.take().expect("pending stream should exist");
 
-        // Deactivate the old stream before marking the replacement ready.  This
+        let had_switch_gap = state
+            .stream
+            .as_ref()
+            .map(|old| old.stream_state.load(Ordering::Acquire) != STREAM_STATE_STREAMING)
+            .unwrap_or(true);
+        if had_switch_gap {
+            levels.mic.record_switch_gap(1);
+        }
+
+        // Deactivate the old stream before marking the replacement ready. This
         // prevents both process callbacks from being ready at the same time and
         // writing to the same encoder worker concurrently.
         if let Some(ref mut old) = state.stream {
@@ -1860,14 +1863,16 @@ fn process_pending_switch(
 
         state.stream = Some(new_stream);
         state.routing = MicRoutingMode::from_device_id(new_id.as_deref());
-        follow_system_default.store(state.routing.is_follow_system_default(), Ordering::Release);
+        sync_follow_system_default(&state.routing, follow_system_default);
 
         let _ = event_tx.send(InternalAudioEvent::MicSwitched(new_id));
         return;
     }
 
     if Instant::now() > pending.deadline {
-        // Timeout. Keep the existing current stream live and report failure.
+        // Timeout. Keep the existing current stream live, revert the flag, and
+        // report failure.
+        sync_follow_system_default(&state.routing, follow_system_default);
         let _ = event_tx.send(InternalAudioEvent::MicSwitchFailed {
             requested: pending
                 .original_requested
@@ -1882,6 +1887,7 @@ fn process_pending_switch(
 }
 
 #[cfg(feature = "real-audio")]
+#[allow(clippy::too_many_arguments)]
 fn connect_and_run(
     config: &RecordingConfig,
     command_rx: Arc<Mutex<StdReceiver<AudioCommand>>>,
@@ -1889,6 +1895,10 @@ fn connect_and_run(
     mic_worker: &EncoderWorker,
     sys_worker: Option<&EncoderWorker>,
     follow_system_default: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
+    mic_recovery: Arc<Mutex<TrackRecoveryController>>,
+    sys_recovery: Arc<Mutex<TrackRecoveryController>>,
+    already_started: Arc<AtomicBool>,
 ) -> Result<(), SessionError> {
     pw::init();
 
@@ -1922,16 +1932,10 @@ fn connect_and_run(
         sys: StreamCounters::new(),
     });
 
-    // Shared pause state
-    let is_paused = Arc::new(AtomicBool::new(false));
-
     // --- Microphone Stream ---
     // Track current mic routing (Follow System Default or Manual override)
     let initial_routing = MicRoutingMode::from_device_id(config.mic_device_id.as_deref());
-    follow_system_default.store(
-        initial_routing.is_follow_system_default(),
-        Ordering::Release,
-    );
+    sync_follow_system_default(&initial_routing, &follow_system_default);
     let mic_state: Arc<Mutex<MicStreamState>> = Arc::new(Mutex::new(MicStreamState {
         stream: None,
         pending: None,
@@ -1954,6 +1958,8 @@ fn connect_and_run(
         levels.clone(),
         is_paused.clone(),
         mic_expected,
+        mic_recovery.clone(),
+        event_tx.clone(),
     ) {
         Ok(stream_handle) => {
             if let Ok(mut state) = mic_state.lock() {
@@ -1978,6 +1984,8 @@ fn connect_and_run(
             levels.clone(),
             is_paused.clone(),
             sys_expected,
+            sys_recovery.clone(),
+            event_tx.clone(),
         )
         .map_err(|e| SessionError::Recoverable(format!("Failed to create system stream: {}", e)))?;
         *sys_stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
@@ -2013,9 +2021,10 @@ fn connect_and_run(
     let sys_handle_clone = sys_handle.clone();
     let levels_clone2 = levels.clone();
     let follow_clone = follow_system_default.clone();
+    let mic_recovery_clone = mic_recovery.clone();
+    let sys_recovery_clone = sys_recovery.clone();
+    let already_started_clone = already_started.clone();
 
-    let mic_recovery = Arc::new(Mutex::new(TrackRecoveryState::new(config.sample_rate)));
-    let sys_recovery = Arc::new(Mutex::new(TrackRecoveryState::new(config.sample_rate)));
     let last_mic_retry = Arc::new(Mutex::new(Instant::now()));
     let last_sys_retry = Arc::new(Mutex::new(Instant::now()));
 
@@ -2028,6 +2037,20 @@ fn connect_and_run(
             if let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     AudioCommand::Stop => {
+                        {
+                            let mut rec =
+                                mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = rec.on_stop(now, paused, |frames| {
+                                send_silence_blocking(&mic_handle_clone.tx, frames)
+                            });
+                        }
+                        if let Some(ref sys_worker_handle) = sys_handle_clone {
+                            let mut rec =
+                                sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = rec.on_stop(now, paused, |frames| {
+                                send_silence_blocking(&sys_worker_handle.tx, frames)
+                            });
+                        }
                         if let Ok(mut stop) = stop_requested_clone.lock() {
                             *stop = true;
                         }
@@ -2035,10 +2058,32 @@ fn connect_and_run(
                         return;
                     }
                     AudioCommand::Pause => {
+                        {
+                            let mut rec =
+                                mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = rec.on_pause(now, |frames| {
+                                try_send_silence(&mic_handle_clone.tx, frames)
+                            });
+                        }
+                        if let Some(ref sys_worker_handle) = sys_handle_clone {
+                            let mut rec =
+                                sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = rec.on_pause(now, |frames| {
+                                try_send_silence(&sys_worker_handle.tx, frames)
+                            });
+                        }
                         is_paused_clone.store(true, Ordering::Release);
                         let _ = event_tx_clone.send(InternalAudioEvent::Paused);
                     }
                     AudioCommand::Resume => {
+                        mic_recovery_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_resume(now);
+                        sys_recovery_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_resume(now);
                         is_paused_clone.store(false, Ordering::Release);
                         let _ = event_tx_clone.send(InternalAudioEvent::Resumed);
                     }
@@ -2138,20 +2183,49 @@ fn connect_and_run(
             let all_accepted = mic_accepted && sys_accepted;
 
             if all_accepted && !format_error {
-                let _ = event_tx_clone.send(InternalAudioEvent::Started);
+                let first_start = !already_started_clone.swap(true, Ordering::AcqRel);
+                if first_start {
+                    let _ = event_tx_clone.send(InternalAudioEvent::Started);
+                }
                 let mic_dev = mic_state_clone
                     .lock()
                     .ok()
                     .and_then(|s| s.routing.target_object().map(str::to_string));
-                let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
-                    track: TrackKind::Mic,
-                    device_id: mic_dev,
-                });
-                if sys_handle_clone.is_some() {
-                    let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
-                        track: TrackKind::System,
-                        device_id: None,
-                    });
+                {
+                    let mut rec = mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.is_connected() {
+                        if first_start {
+                            let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                                track: TrackKind::Mic,
+                                device_id: mic_dev,
+                            });
+                        }
+                    } else if let Ok((true, _)) = rec.on_stream_connected(now, paused, |frames| {
+                        try_send_silence(&mic_handle_clone.tx, frames)
+                    }) {
+                        let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                            track: TrackKind::Mic,
+                            device_id: mic_dev,
+                        });
+                    }
+                }
+                if let Some(ref sys_worker_handle) = sys_handle_clone {
+                    let mut rec = sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.is_connected() {
+                        if first_start {
+                            let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                                track: TrackKind::System,
+                                device_id: None,
+                            });
+                        }
+                    } else if let Ok((true, _)) = rec.on_stream_connected(now, paused, |frames| {
+                        try_send_silence(&sys_worker_handle.tx, frames)
+                    }) {
+                        let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                            track: TrackKind::System,
+                            device_id: None,
+                        });
+                    }
                 }
                 pending_start_clone.store(false, Ordering::Release);
             } else if format_error || now > startup_deadline {
@@ -2162,6 +2236,24 @@ fn connect_and_run(
                 }
                 loop_clone.quit();
                 return;
+            } else {
+                // During a PipeWire daemon reconnect handshake, keep padding
+                // silence while streams negotiate so wall-clock duration holds.
+                let mut mic_rec = mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                if !mic_rec.is_connected() {
+                    let _ = mic_rec.on_tick(now, paused, StreamCountersSnapshot::default(), |f| {
+                        try_send_silence(&mic_handle_clone.tx, f)
+                    });
+                }
+                if let Some(ref sys_worker_handle) = sys_handle_clone {
+                    let mut sys_rec = sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    if !sys_rec.is_connected() {
+                        let _ =
+                            sys_rec.on_tick(now, paused, StreamCountersSnapshot::default(), |f| {
+                                try_send_silence(&sys_worker_handle.tx, f)
+                            });
+                    }
+                }
             }
         }
 
@@ -2173,20 +2265,20 @@ fn connect_and_run(
             levels_clone2.clone(),
             is_paused_clone.clone(),
             mic_expected,
+            &mic_recovery_clone,
             &event_tx_clone,
             &follow_clone,
         );
 
-        // Dropout detection, silence padding, and automatic re-attach (ADR 0002).
+        // Dropout detection, loss-accounting silence padding, and automatic re-attach (ADR 0002).
         if !pending_start_clone.load(Ordering::Acquire) {
-            // Drain stream loss counters without aborting the recording.
-            let _ = levels_clone2.mic.take_delta();
-            let _ = levels_clone2.sys.take_delta();
+            let mic_loss = levels_clone2.mic.take_delta();
+            let sys_loss = levels_clone2.sys.take_delta();
 
-            // --- Mic track health & silence padding ---
+            // --- Mic track health, loss accounting & silence padding ---
             {
                 let mut state = mic_state_clone.lock().unwrap_or_else(|e| e.into_inner());
-                let mut recovery = mic_recovery.lock().unwrap_or_else(|e| e.into_inner());
+                let mut recovery = mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let stream_state = state
                     .stream
                     .as_ref()
@@ -2195,128 +2287,118 @@ fn connect_and_run(
                 let dev_id = state.routing.target_object().map(str::to_string);
 
                 if stream_state == STREAM_STATE_DISCONNECTED || stream_state == STREAM_STATE_ERROR {
-                    if recovery.mark_disconnected(now) {
+                    if recovery.on_stream_disconnected(now) {
                         let _ = event_tx_clone.send(InternalAudioEvent::TrackDisconnected {
                             track: TrackKind::Mic,
                             device_id: dev_id.clone(),
                             reason: Some("microphone stream disconnected".to_string()),
                         });
                     }
-                    let frames = recovery.take_silence_frames(now, paused);
-                    if frames > 0 {
-                        let _ = mic_handle_clone
-                            .tx
-                            .try_send(EncoderMessage::WriteSilence { frames });
-                    }
-                    // Attempt automatic re-attach when stream entered Error or was dropped.
-                    if stream_state == STREAM_STATE_ERROR {
-                        let mut last_retry =
-                            last_mic_retry.lock().unwrap_or_else(|e| e.into_inner());
-                        if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500)
-                        {
-                            *last_retry = now;
-                            if let Ok(new_stream) = create_mic_stream(
-                                core_clone.clone(),
-                                state.routing.target_object(),
-                                &mic_handle_clone,
-                                levels_clone2.clone(),
-                                is_paused_clone.clone(),
-                                mic_expected,
-                            ) {
-                                new_stream.active.store(true, Ordering::Release);
-                                new_stream.ready.store(true, Ordering::Release);
-                                state.stream = Some(new_stream);
-                            }
-                        }
-                    }
-                } else if stream_state == STREAM_STATE_STREAMING {
-                    let (reattached, flush_frames) = recovery.mark_connected(now, paused);
-                    if flush_frames > 0 {
-                        let _ = mic_handle_clone
-                            .tx
-                            .try_send(EncoderMessage::WriteSilence {
-                                frames: flush_frames,
-                            });
-                    }
-                    if reattached {
+                } else if stream_state == STREAM_STATE_STREAMING && !recovery.is_connected() {
+                    if let Ok((true, _)) = recovery.on_stream_connected(now, paused, |frames| {
+                        try_send_silence(&mic_handle_clone.tx, frames)
+                    }) {
                         let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
                             track: TrackKind::Mic,
-                            device_id: dev_id,
+                            device_id: dev_id.clone(),
                         });
                     }
-                } else if !recovery.is_connected() {
-                    let frames = recovery.take_silence_frames(now, paused);
-                    if frames > 0 {
-                        let _ = mic_handle_clone
-                            .tx
-                            .try_send(EncoderMessage::WriteSilence { frames });
+                }
+
+                let tick = recovery.on_tick(now, paused, mic_loss, |frames| {
+                    try_send_silence(&mic_handle_clone.tx, frames)
+                });
+                if tick.reattached {
+                    let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                        track: TrackKind::Mic,
+                        device_id: dev_id,
+                    });
+                }
+                if tick.channel_disconnected {
+                    mic_handle_clone.failed.store(true, Ordering::Release);
+                }
+
+                // Attempt automatic re-attach when stream entered Error or was dropped.
+                if stream_state == STREAM_STATE_ERROR {
+                    let mut last_retry = last_mic_retry.lock().unwrap_or_else(|e| e.into_inner());
+                    if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500) {
+                        *last_retry = now;
+                        if let Ok(new_stream) = create_mic_stream(
+                            core_clone.clone(),
+                            state.routing.target_object(),
+                            &mic_handle_clone,
+                            levels_clone2.clone(),
+                            is_paused_clone.clone(),
+                            mic_expected,
+                            mic_recovery_clone.clone(),
+                            event_tx_clone.clone(),
+                        ) {
+                            new_stream.active.store(true, Ordering::Release);
+                            new_stream.ready.store(true, Ordering::Release);
+                            state.stream = Some(new_stream);
+                        }
                     }
                 }
             }
 
-            // --- System audio track health & silence padding ---
+            // --- System audio track health, loss accounting & silence padding ---
             if let Some(ref sys_worker_handle) = sys_handle_clone {
                 let mut sys = sys_stream_clone.lock().unwrap_or_else(|e| e.into_inner());
-                let mut recovery = sys_recovery.lock().unwrap_or_else(|e| e.into_inner());
+                let mut recovery = sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let stream_state = sys
                     .as_ref()
                     .map(|s| s.stream_state.load(Ordering::Acquire))
                     .unwrap_or(STREAM_STATE_ERROR);
 
                 if stream_state == STREAM_STATE_DISCONNECTED || stream_state == STREAM_STATE_ERROR {
-                    if recovery.mark_disconnected(now) {
+                    if recovery.on_stream_disconnected(now) {
                         let _ = event_tx_clone.send(InternalAudioEvent::TrackDisconnected {
                             track: TrackKind::System,
                             device_id: None,
                             reason: Some("system audio stream disconnected".to_string()),
                         });
                     }
-                    let frames = recovery.take_silence_frames(now, paused);
-                    if frames > 0 {
-                        let _ = sys_worker_handle
-                            .tx
-                            .try_send(EncoderMessage::WriteSilence { frames });
-                    }
-                    if stream_state == STREAM_STATE_ERROR {
-                        let mut last_retry =
-                            last_sys_retry.lock().unwrap_or_else(|e| e.into_inner());
-                        if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500)
-                        {
-                            *last_retry = now;
-                            if let Ok(new_stream) = create_system_stream(
-                                core_clone.clone(),
-                                sys_worker_handle,
-                                levels_clone2.clone(),
-                                is_paused_clone.clone(),
-                                sys_expected,
-                            ) {
-                                new_stream.active.store(true, Ordering::Release);
-                                new_stream.ready.store(true, Ordering::Release);
-                                *sys = Some(new_stream);
-                            }
-                        }
-                    }
-                } else if stream_state == STREAM_STATE_STREAMING {
-                    let (reattached, flush_frames) = recovery.mark_connected(now, paused);
-                    if flush_frames > 0 {
-                        let _ = sys_worker_handle
-                            .tx
-                            .try_send(EncoderMessage::WriteSilence {
-                                frames: flush_frames,
-                            });
-                    }
-                    if reattached {
+                } else if stream_state == STREAM_STATE_STREAMING && !recovery.is_connected() {
+                    if let Ok((true, _)) = recovery.on_stream_connected(now, paused, |frames| {
+                        try_send_silence(&sys_worker_handle.tx, frames)
+                    }) {
                         let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
                             track: TrackKind::System,
                             device_id: None,
                         });
                     }
-                } else if !recovery.is_connected() {
-                    let frames = recovery.take_silence_frames(now, paused);
-                    if frames > 0 {
-                        let _ = sys_worker_handle
-                            .tx
-                            .try_send(EncoderMessage::WriteSilence { frames });
+                }
+
+                let tick = recovery.on_tick(now, paused, sys_loss, |frames| {
+                    try_send_silence(&sys_worker_handle.tx, frames)
+                });
+                if tick.reattached {
+                    let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                        track: TrackKind::System,
+                        device_id: None,
+                    });
+                }
+                if tick.channel_disconnected {
+                    sys_worker_handle.failed.store(true, Ordering::Release);
+                }
+
+                if stream_state == STREAM_STATE_ERROR {
+                    let mut last_retry = last_sys_retry.lock().unwrap_or_else(|e| e.into_inner());
+                    if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500) {
+                        *last_retry = now;
+                        if let Ok(new_stream) = create_system_stream(
+                            core_clone.clone(),
+                            sys_worker_handle,
+                            levels_clone2.clone(),
+                            is_paused_clone.clone(),
+                            sys_expected,
+                            sys_recovery_clone.clone(),
+                            event_tx_clone.clone(),
+                        ) {
+                            new_stream.active.store(true, Ordering::Release);
+                            new_stream.ready.store(true, Ordering::Release);
+                            *sys = Some(new_stream);
+                        }
                     }
                 }
             }
@@ -2398,6 +2480,12 @@ fn run_audio_thread(
         });
     }
 
+    // Persistent track recovery and pause state across PipeWire daemon reconnects.
+    let is_paused = Arc::new(AtomicBool::new(false));
+    let mic_recovery = Arc::new(Mutex::new(TrackRecoveryController::new(config.sample_rate)));
+    let sys_recovery = Arc::new(Mutex::new(TrackRecoveryController::new(config.sample_rate)));
+    let already_started = Arc::new(AtomicBool::new(false));
+
     let result = loop {
         match connect_and_run(
             &config,
@@ -2406,6 +2494,10 @@ fn run_audio_thread(
             &mic_worker,
             sys_worker.as_ref(),
             follow_system_default.clone(),
+            is_paused.clone(),
+            mic_recovery.clone(),
+            sys_recovery.clone(),
+            already_started.clone(),
         ) {
             Ok(()) => {
                 // Clean stop; finalize workers before returning.
@@ -2416,9 +2508,33 @@ fn run_audio_thread(
                 break Err(e);
             }
             Err(SessionError::Recoverable(_e)) => {
-                // Recoverable, notify and retry. Check for stop between retries
-                // so the session can terminate even during repeated PipeWire
-                // connection failures.
+                // Recoverable PipeWire daemon disconnect: mark tracks disconnected
+                // and pad silence across the reconnect backoff window so neither
+                // track drifts while PipeWire restarts.
+                let now = Instant::now();
+                if mic_recovery
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_stream_disconnected(now)
+                {
+                    let _ = event_tx.send(InternalAudioEvent::TrackDisconnected {
+                        track: TrackKind::Mic,
+                        device_id: config.mic_device_id.clone(),
+                        reason: Some("PipeWire daemon disconnected".to_string()),
+                    });
+                }
+                if sys_worker.is_some()
+                    && sys_recovery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_stream_disconnected(now)
+                {
+                    let _ = event_tx.send(InternalAudioEvent::TrackDisconnected {
+                        track: TrackKind::System,
+                        device_id: None,
+                        reason: Some("PipeWire daemon disconnected".to_string()),
+                    });
+                }
                 let _ = event_tx.send(InternalAudioEvent::PipeWireDisconnected);
 
                 let mut stop = false;
@@ -2431,11 +2547,83 @@ fn run_audio_thread(
                     {
                         Ok(AudioCommand::Stop)
                         | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            let stop_now = Instant::now();
+                            let paused = is_paused.load(Ordering::Acquire);
+                            let _ = mic_recovery
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_stop(stop_now, paused, |frames| {
+                                    send_silence_blocking(&mic_worker.tx, frames)
+                                });
+                            if let Some(ref sys) = sys_worker {
+                                let _ = sys_recovery
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .on_stop(stop_now, paused, |frames| {
+                                        send_silence_blocking(&sys.tx, frames)
+                                    });
+                            }
                             stop = true;
                             break;
                         }
-                        Ok(_) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waited += 1,
+                        Ok(AudioCommand::Pause) => {
+                            let pause_now = Instant::now();
+                            let _ = mic_recovery
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_pause(pause_now, |frames| {
+                                    try_send_silence(&mic_worker.tx, frames)
+                                });
+                            if let Some(ref sys) = sys_worker {
+                                let _ = sys_recovery
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .on_pause(pause_now, |frames| {
+                                        try_send_silence(&sys.tx, frames)
+                                    });
+                            }
+                            is_paused.store(true, Ordering::Release);
+                            let _ = event_tx.send(InternalAudioEvent::Paused);
+                        }
+                        Ok(AudioCommand::Resume) => {
+                            let resume_now = Instant::now();
+                            mic_recovery
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_resume(resume_now);
+                            sys_recovery
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_resume(resume_now);
+                            is_paused.store(false, Ordering::Release);
+                            let _ = event_tx.send(InternalAudioEvent::Resumed);
+                        }
+                        Ok(AudioCommand::SwitchMic(_)) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            let tick_now = Instant::now();
+                            let paused = is_paused.load(Ordering::Acquire);
+                            let _ = mic_recovery
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_tick(
+                                    tick_now,
+                                    paused,
+                                    StreamCountersSnapshot::default(),
+                                    |frames| try_send_silence(&mic_worker.tx, frames),
+                                );
+                            if let Some(ref sys) = sys_worker {
+                                let _ = sys_recovery
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .on_tick(
+                                        tick_now,
+                                        paused,
+                                        StreamCountersSnapshot::default(),
+                                        |frames| try_send_silence(&sys.tx, frames),
+                                    );
+                            }
+                            waited += 1;
+                        }
                     }
                 }
                 if stop {
@@ -2829,32 +3017,79 @@ mod tests {
 
     #[test]
     fn test_track_recovery_state_pads_exact_silence_frames_and_respects_pause() {
-        let mut recovery = TrackRecoveryState::new(48000);
+        let mut recovery = TrackRecoveryController::new(48000);
         let t0 = Instant::now();
 
         assert!(recovery.is_connected());
-        assert_eq!(recovery.take_silence_frames(t0, false), 0);
+        assert_eq!(
+            recovery
+                .on_tick(t0, false, StreamCountersSnapshot::default(), |_| Ok(()))
+                .flushed_frames,
+            0
+        );
 
         // Transition to disconnected
-        assert!(recovery.mark_disconnected(t0));
+        assert!(recovery.on_stream_disconnected(t0));
         assert!(!recovery.is_connected());
         // Duplicate disconnect is a no-op
-        assert!(!recovery.mark_disconnected(t0 + Duration::from_millis(10)));
+        assert!(!recovery.on_stream_disconnected(t0 + Duration::from_millis(10)));
 
         // Advance 100ms unpaused -> 4800 frames at 48kHz
         let t1 = t0 + Duration::from_millis(100);
-        assert_eq!(recovery.take_silence_frames(t1, false), 4800);
+        assert_eq!(
+            recovery
+                .on_tick(t1, false, StreamCountersSnapshot::default(), |_| Ok(()))
+                .flushed_frames,
+            4800
+        );
 
         // Advance 200ms while paused -> 0 silence frames, clock advances
         let t2 = t1 + Duration::from_millis(200);
-        assert_eq!(recovery.take_silence_frames(t2, true), 0);
+        assert_eq!(
+            recovery
+                .on_tick(t2, true, StreamCountersSnapshot::default(), |_| Ok(()))
+                .flushed_frames,
+            0
+        );
 
         // Advance 50ms unpaused and re-attach -> flushes remaining 2400 frames
         let t3 = t2 + Duration::from_millis(50);
-        let (reattached, flush_frames) = recovery.mark_connected(t3, false);
+        let (reattached, flush_frames) =
+            recovery.on_stream_connected(t3, false, |_| Ok(())).unwrap();
         assert!(reattached);
         assert_eq!(flush_frames, 2400);
         assert!(recovery.is_connected());
+    }
+
+    #[cfg(not(feature = "real-audio"))]
+    #[test]
+    fn test_mock_session_switch_mic_failure_reverts_follow_system_default() {
+        let mut session = start_recording_impl(test_config()).unwrap();
+        assert!(session.is_follow_system_default());
+
+        session.simulate_next_mic_switch_failure().unwrap();
+        session
+            .switch_mic(Some("missing_usb_mic".to_string()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_failed = false;
+        while Instant::now() < deadline && !saw_failed {
+            for ev in session.poll_events().unwrap() {
+                if ev.type_ == "mic_switch_failed" {
+                    saw_failed = true;
+                }
+            }
+            if !saw_failed {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_failed, "expected mic_switch_failed event");
+        assert!(
+            session.is_follow_system_default(),
+            "follow_system_default must revert to true after failed switch to manual mic"
+        );
+        assert!(session.shutdown_sync().is_none());
     }
 
     #[test]
