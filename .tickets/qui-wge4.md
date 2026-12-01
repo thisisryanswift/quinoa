@@ -1,6 +1,6 @@
 ---
 id: qui-wge4
-status: open
+status: in_progress
 deps: [qui-ye15]
 links: []
 created: 2026-12-01T17:39:16Z
