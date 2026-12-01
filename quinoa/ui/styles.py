@@ -162,3 +162,90 @@ CITATION_BUTTON = """
         color: #fff;
     }
 """
+
+# Hover Pill compact floating overlay styles
+HOVER_PILL_CONTAINER = """
+    QFrame#hoverPillContainer {
+        background-color: rgba(30, 32, 36, 238);
+        border: 1px solid rgba(255, 255, 255, 36);
+        border-radius: 18px;
+    }
+    QFrame#hoverPillContainer QLabel {
+        color: #f4f6f8;
+        font-size: 12px;
+    }
+"""
+
+HOVER_PILL_PRIMARY_BUTTON = """
+    QPushButton {
+        background-color: #e74c3c;
+        color: white;
+        border: none;
+        border-radius: 10px;
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: bold;
+    }
+    QPushButton:hover {
+        background-color: #c0392b;
+    }
+    QPushButton:pressed {
+        background-color: #a93226;
+    }
+"""
+
+HOVER_PILL_ACCENT_BUTTON = """
+    QPushButton {
+        background-color: #3498db;
+        color: white;
+        border: none;
+        border-radius: 10px;
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: bold;
+    }
+    QPushButton:hover {
+        background-color: #2980b9;
+    }
+"""
+
+HOVER_PILL_SECONDARY_BUTTON = """
+    QPushButton {
+        background-color: rgba(255, 255, 255, 24);
+        color: #e6e9ed;
+        border: 1px solid rgba(255, 255, 255, 28);
+        border-radius: 10px;
+        padding: 4px 9px;
+        font-size: 12px;
+    }
+    QPushButton:hover {
+        background-color: rgba(255, 255, 255, 42);
+    }
+    QPushButton:disabled {
+        color: rgba(230, 233, 237, 100);
+        border-color: rgba(255, 255, 255, 14);
+    }
+"""
+
+HOVER_PILL_AMBER_DOT = """
+    QLabel {
+        background-color: #f39c12;
+        border: 1px solid #d68910;
+        border-radius: 5px;
+        min-width: 10px;
+        max-width: 10px;
+        min-height: 10px;
+        max-height: 10px;
+    }
+"""
+
+HOVER_PILL_RECORDING_DOT = """
+    QLabel {
+        background-color: #e74c3c;
+        border-radius: 4px;
+        min-width: 8px;
+        max-width: 8px;
+        min-height: 8px;
+        max-height: 8px;
+    }
+"""

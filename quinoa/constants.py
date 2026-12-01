@@ -38,6 +38,8 @@ SILENCE_NOTIFICATION_SECONDS = 90  # Notify after this many seconds of silence
 CALL_DEBOUNCE_SECONDS = 3.0  # Hold mic for 3s before declaring a Call active
 AUTO_STOP_COUNTDOWN_SECONDS = 15.0  # Auto-Stop Countdown grace period after Call ends
 MEETING_AUTOLINK_WINDOW_MINUTES = 10  # Match active or imminent Meetings within ±10 min
+HOVER_PILL_POST_STOP_MS = 5000  # Post-stop confirmation display duration before hiding
+HOVER_PILL_MARGIN = 16  # Screen-edge margin (px) for the Hover Pill overlay
 DEFAULT_CALL_IGNORE_LIST: tuple[str, ...] = (
     "obs",
     "obs-studio",
