@@ -1,6 +1,6 @@
 ---
 id: qui-ak04
-status: open
+status: in_progress
 deps: []
 links: []
 created: 2026-12-01T16:00:39Z
