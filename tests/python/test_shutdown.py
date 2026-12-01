@@ -185,6 +185,8 @@ class FakeMiddlePanel(QWidget):
     recording_stopped = pyqtSignal(str)
     silence_detected = pyqtSignal()
     metadata_changed = pyqtSignal(str)
+    track_warning_changed = pyqtSignal(object)
+    recording_telemetry = pyqtSignal(float, float, float)
 
     def __init__(
         self,
@@ -199,6 +201,7 @@ class FakeMiddlePanel(QWidget):
         self.on_history_changed = on_history_changed
         self.calls: list[str] = []
         self._recording = False
+        self.device_monitor = None
         self.record_btn = MagicMock()
         self.record_btn.isEnabled.return_value = True
         self._auto_transcribe_timer = QTimer(self)

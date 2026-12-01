@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+from pathlib import Path
 
 from google.genai.errors import APIError
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -15,15 +16,23 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
+from quinoa.autostart import is_autostart_enabled, set_autostart_enabled
 from quinoa.calendar import authenticate, get_user_email, is_authenticated, logout
 from quinoa.config import config
-from quinoa.constants import GEMINI_AVAILABLE_MODELS, GEMINI_MODEL_TRANSCRIPTION
+from quinoa.constants import (
+    DEFAULT_CALL_IGNORE_LIST,
+    GEMINI_AVAILABLE_MODELS,
+    GEMINI_MODEL_TRANSCRIPTION,
+)
 
 logger = logging.getLogger("quinoa")
 
@@ -131,12 +140,22 @@ class SettingsDialog(QDialog):
     calendar_connected = pyqtSignal()
     calendar_disconnected = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, autostart_path: Path | None = None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(450)
+        self.setMinimumWidth(480)
+        self._autostart_path = autostart_path
 
-        layout = QVBoxLayout(self)
+        outer_layout = QVBoxLayout(self)
+
+        scroll_area = QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll_content = QWidget(scroll_area)
+        layout = QVBoxLayout(scroll_content)
+        scroll_area.setWidget(scroll_content)
+        outer_layout.addWidget(scroll_area, stretch=1)
+
         form = QFormLayout()
 
         # API Key
@@ -272,6 +291,53 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(calendar_group)
 
+        # Startup & Call Detection settings group
+        call_group = QGroupBox("Startup & Call Detection")
+        call_layout = QVBoxLayout(call_group)
+
+        self.start_minimized_checkbox = QCheckBox("Start minimized on login")
+        self.start_minimized_checkbox.setChecked(is_autostart_enabled(path=self._autostart_path))
+        call_layout.addWidget(self.start_minimized_checkbox)
+
+        start_minimized_info = QLabel(
+            "Launch Quinoa in the system tray at login so PipeWire Call detection\n"
+            "and the Hover Pill stay ready in the background."
+        )
+        start_minimized_info.setStyleSheet("color: #888; font-size: 11px;")
+        call_layout.addWidget(start_minimized_info)
+
+        ignore_label = QLabel("Call Ignore List (apps excluded from Call detection):")
+        call_layout.addWidget(ignore_label)
+
+        self.call_ignore_list_widget = QListWidget()
+        self.call_ignore_list_widget.setMaximumHeight(110)
+        raw_ignored = config.get("call_ignore_list", None)
+        ignored_entries = (
+            raw_ignored if isinstance(raw_ignored, (list, tuple)) else DEFAULT_CALL_IGNORE_LIST
+        )
+        for entry in ignored_entries:
+            cleaned = str(entry).strip()
+            if cleaned:
+                self.call_ignore_list_widget.addItem(cleaned)
+        call_layout.addWidget(self.call_ignore_list_widget)
+
+        ignore_controls = QHBoxLayout()
+        self.ignore_app_input = QLineEdit()
+        self.ignore_app_input.setPlaceholderText("Application name (e.g. obs, whisper)")
+        self.ignore_app_input.returnPressed.connect(self._on_add_ignore_app)
+        ignore_controls.addWidget(self.ignore_app_input, stretch=1)
+
+        self.add_ignore_app_btn = QPushButton("Add")
+        self.add_ignore_app_btn.clicked.connect(self._on_add_ignore_app)
+        ignore_controls.addWidget(self.add_ignore_app_btn)
+
+        self.remove_ignore_app_btn = QPushButton("Remove")
+        self.remove_ignore_app_btn.clicked.connect(self._on_remove_ignore_app)
+        ignore_controls.addWidget(self.remove_ignore_app_btn)
+        call_layout.addLayout(ignore_controls)
+
+        layout.addWidget(call_group)
+
         # Update calendar UI state
         self._update_calendar_status()
 
@@ -281,7 +347,34 @@ class SettingsDialog(QDialog):
         )
         buttons.accepted.connect(self.save_settings)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        outer_layout.addWidget(buttons)
+
+    def get_call_ignore_list(self) -> list[str]:
+        """Return the current Call Ignore List entries from the dialog."""
+        entries: list[str] = []
+        for idx in range(self.call_ignore_list_widget.count()):
+            item = self.call_ignore_list_widget.item(idx)
+            if item is not None:
+                cleaned = item.text().strip()
+                if cleaned:
+                    entries.append(cleaned)
+        return entries
+
+    def _on_add_ignore_app(self) -> None:
+        """Add an application name to the Call Ignore List with case-insensitive deduplication."""
+        cleaned = self.ignore_app_input.text().strip()
+        if not cleaned:
+            return
+        existing_lower = {entry.lower() for entry in self.get_call_ignore_list()}
+        if cleaned.lower() not in existing_lower:
+            self.call_ignore_list_widget.addItem(cleaned)
+        self.ignore_app_input.clear()
+
+    def _on_remove_ignore_app(self) -> None:
+        """Remove the currently selected entry from the Call Ignore List."""
+        row = self.call_ignore_list_widget.currentRow()
+        if row >= 0:
+            self.call_ignore_list_widget.takeItem(row)
 
     def browse_output_dir(self):
         path = QFileDialog.getExistingDirectory(
@@ -315,6 +408,15 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Invalid Input", f"Output directory is not writable:\n{e}")
             return
 
+        autostart_enabled = self.start_minimized_checkbox.isChecked()
+        try:
+            set_autostart_enabled(autostart_enabled, path=self._autostart_path)
+        except OSError as e:
+            QMessageBox.warning(
+                self, "Autostart Error", f"Failed to update login autostart entry:\n{e}"
+            )
+            return
+
         config.set("api_key", api_key)
         config.set("output_dir", output_dir)
         config.set("gemini_model", self.model_combo.currentText())
@@ -324,6 +426,8 @@ class SettingsDialog(QDialog):
         config.set("recording_reminder_enabled", self.recording_reminder_checkbox.isChecked())
         config.set("notify_video_only", self.notify_video_only_checkbox.isChecked())
         config.set("reminder_grace_period_minutes", self.grace_period_spin.value())
+        config.set("start_minimized_on_login", autostart_enabled)
+        config.set("call_ignore_list", self.get_call_ignore_list())
         self.accept()
 
     def _on_models_fetched(self, models: list[str]) -> None:

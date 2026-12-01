@@ -220,13 +220,28 @@ class SigintBridge(QObject):
             self._write_fd = -1
 
 
-def main():
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for Quinoa."""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--test", action="store_true", help="Run in test mode (record for 3s and exit)"
     )
+    parser.add_argument(
+        "--minimized",
+        action="store_true",
+        help="Start minimized to the system tray",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def should_start_minimized(args_minimized: bool, *, tray_visible: bool) -> bool:
+    """Return True only when --minimized was requested and the system tray is available."""
+    return bool(args_minimized and tray_visible)
+
+
+def main():
+    args = parse_args()
 
     setup_logging(verbose=args.verbose)
 
@@ -234,7 +249,16 @@ def main():
     app.setWindowIcon(load_app_icon())
 
     window = MainWindow()
-    window.showMaximized()
+    tray_visible = window.tray_manager.is_visible()
+    if tray_visible:
+        # Keep the app alive in the background when minimized to tray or when
+        # the Hover Pill overlay hides.
+        app.setQuitOnLastWindowClosed(False)
+
+    if should_start_minimized(args.minimized, tray_visible=tray_visible):
+        logger.info("Starting minimized to system tray")
+    else:
+        window.showMaximized()
 
     bridge = SigintBridge()
     bridge.quit_requested.connect(window.request_quit)
