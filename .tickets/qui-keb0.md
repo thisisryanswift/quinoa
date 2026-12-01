@@ -1,6 +1,6 @@
 ---
 id: qui-keb0
-status: open
+status: in_progress
 deps: [qui-f6ep]
 links: []
 created: 2026-12-01T16:00:39Z
