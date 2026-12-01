@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -7,6 +8,8 @@ from typing import Any
 
 import keyring
 import keyring.errors
+
+from quinoa.constants import DEFAULT_CALL_IGNORE_LIST
 
 logger = logging.getLogger("quinoa")
 
@@ -38,12 +41,14 @@ DEFAULT_CONFIG = {
     "recording_reminder_enabled": True,  # Warn if meeting started but not recording
     "reminder_grace_period_minutes": 2,  # Minutes after meeting start before reminder
     "notify_video_only": True,  # Only notify for meetings with video links
+    # Call Detection
+    "call_ignore_list": list(DEFAULT_CALL_IGNORE_LIST),
 }
 
 
 class Config:
     def __init__(self) -> None:
-        self._data = DEFAULT_CONFIG.copy()
+        self._data = copy.deepcopy(DEFAULT_CONFIG)
         self.load()
 
     def load(self) -> None:

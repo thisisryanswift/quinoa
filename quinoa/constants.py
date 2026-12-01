@@ -34,6 +34,20 @@ TIMER_INTERVAL_MS = 100
 SILENCE_THRESHOLD = 0.01  # VU level below which audio is considered silent
 SILENCE_NOTIFICATION_SECONDS = 90  # Notify after this many seconds of silence
 
+# Call Detection & Lifecycle
+CALL_DEBOUNCE_SECONDS = 3.0  # Hold mic for 3s before declaring a Call active
+AUTO_STOP_COUNTDOWN_SECONDS = 15.0  # Auto-Stop Countdown grace period after Call ends
+MEETING_AUTOLINK_WINDOW_MINUTES = 10  # Match active or imminent Meetings within ±10 min
+DEFAULT_CALL_IGNORE_LIST: tuple[str, ...] = (
+    "obs",
+    "obs-studio",
+    "obs studio",
+    "whisper",
+    "nerd-dictation",
+    "voxtype",
+    "speech-dispatcher",
+)
+
 # Storage
 MIN_DISK_SPACE_BYTES = 500 * 1024 * 1024  # 500 MB
 
