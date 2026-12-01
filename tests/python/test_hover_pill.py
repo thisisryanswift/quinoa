@@ -187,27 +187,16 @@ def test_hover_pill_recording_state_renders_timer_vu_amber_indicator_and_signals
     assert pill.elapsed_text == "00:12"
     assert pill.vu_meter.mic_level == pytest.approx(0.65)
     assert pill.vu_meter.system_level == pytest.approx(0.35)
-    assert not pill.track_warning_dot.isVisible()
 
     # Live updates while recording
     pill.update_recording(
         elapsed_seconds=125.4,
         mic_level=1.5,
         system_level=-0.2,
-        track_warning="Microphone disconnected — recording system audio only",
     )
     assert pill.elapsed_text == "02:05"
     assert pill.vu_meter.mic_level == pytest.approx(1.0)
     assert pill.vu_meter.system_level == pytest.approx(0.0)
-    assert pill.track_warning_dot.isVisible()
-    assert (
-        pill.track_warning_dot.toolTip() == "Microphone disconnected — recording system audio only"
-    )
-
-    # Clearing the warning hides the amber dot
-    pill.set_track_warning(None)
-    assert not pill.track_warning_dot.isVisible()
-    assert pill.track_warning_dot.toolTip() == ""
 
     # Buttons emit signals without automatically closing/opening the main window
     pill.notes_button.click()
@@ -589,24 +578,20 @@ def test_create_surface_adapter_real_backend_falls_back_cleanly_on_bundled_pyqt6
     assert isinstance(adapter, ToolWindowSurfaceAdapter)
 
 
-def test_hover_pill_preserves_amber_warning_and_elapsed_timer_from_countdown_to_recording(
+def test_hover_pill_preserves_elapsed_timer_and_vu_from_countdown_to_recording(
     qapp: QApplication,
 ) -> None:
-    """Returning from Auto-Stop Countdown to Recording preserves track warning and elapsed time."""
+    """Returning from Auto-Stop Countdown to Recording preserves elapsed time and VU levels."""
     from quinoa.audio.call_controller import CallState, CallStatus, CallStream
     from quinoa.ui.hover_pill import HoverPill, HoverPillState
 
     pill = HoverPill()
-    warning = "Microphone disconnected — reconnecting"
     pill.show_recording(
         elapsed_seconds=95.0,
         mic_level=0.7,
         system_level=0.3,
-        track_warning=warning,
     )
     assert pill.elapsed_text == "01:35"
-    assert pill.current_track_warning == warning
-    assert not pill.track_warning_dot.isHidden()
 
     # Transition to Auto-Stop Countdown
     pill.apply_call_status(
@@ -636,9 +621,8 @@ def test_hover_pill_preserves_amber_warning_and_elapsed_timer_from_countdown_to_
     )
     assert pill.state is HoverPillState.RECORDING
     assert pill.elapsed_text == "01:35"
-    assert pill.current_track_warning == warning
-    assert not pill.track_warning_dot.isHidden()
-    assert pill.track_warning_dot.toolTip() == warning
+    assert pill.vu_meter.mic_level == pytest.approx(0.7)
+    assert pill.vu_meter.system_level == pytest.approx(0.3)
     pill.close()
 
 

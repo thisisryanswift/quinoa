@@ -665,7 +665,7 @@ def test_hover_pill_main_window_full_call_recording_sync_and_post_stop(
         db.link_recording_to_event.assert_called_once()
         assert db.link_recording_to_event.call_args.args[0] == "evt-weekly-sync"
 
-        # 3. Track disconnect -> amber dot on Hover Pill; reconnect -> clears
+        # 3. Track disconnect -> MiddlePanel tracks warning; reconnect -> clears
         fake_session.poll_events.return_value = [
             SimpleNamespace(
                 type_="track_disconnected",
@@ -676,7 +676,7 @@ def test_hover_pill_main_window_full_call_recording_sync_and_post_stop(
             )
         ]
         window.middle_panel._poll_recording_events()
-        assert not window.hover_pill.track_warning_dot.isHidden()
+        assert window.middle_panel.current_track_warning is not None
 
         fake_session.poll_events.return_value = [
             SimpleNamespace(
@@ -688,7 +688,7 @@ def test_hover_pill_main_window_full_call_recording_sync_and_post_stop(
             )
         ]
         window.middle_panel._poll_recording_events()
-        assert window.hover_pill.track_warning_dot.isHidden()
+        assert window.middle_panel.current_track_warning is None
 
         # 4. Call ends -> Auto-Stop Countdown -> Keep Recording cancels it
         monitor.inject_stream_ended(101)

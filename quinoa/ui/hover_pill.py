@@ -36,7 +36,6 @@ from quinoa.ui.layer_shell import (
 )
 from quinoa.ui.styles import (
     HOVER_PILL_ACCENT_BUTTON,
-    HOVER_PILL_AMBER_DOT,
     HOVER_PILL_CONTAINER,
     HOVER_PILL_PRIMARY_BUTTON,
     HOVER_PILL_RECORDING_DOT,
@@ -44,8 +43,6 @@ from quinoa.ui.styles import (
 )
 
 logger = logging.getLogger("quinoa")
-
-_UNSET = object()
 
 
 def format_elapsed_time(seconds: float | int) -> str:
@@ -171,7 +168,6 @@ class HoverPill(QWidget):
         self._post_stop_duration_ms = max(0, post_stop_duration_ms)
         self._state = HoverPillState.HIDDEN
         self._current_app_name: str | None = None
-        self._current_track_warning: str | None = None
         self._elapsed_seconds: float = 0.0
         self._custom_position: QPoint | None = None
         self._drag_offset: QPoint | None = None
@@ -265,11 +261,6 @@ class HoverPill(QWidget):
 
         self.vu_meter = MiniVuMeter(page)
         layout.addWidget(self.vu_meter)
-
-        self.track_warning_dot = QLabel(page)
-        self.track_warning_dot.setStyleSheet(HOVER_PILL_AMBER_DOT)
-        self.track_warning_dot.hide()
-        layout.addWidget(self.track_warning_dot)
 
         self.notes_button = QPushButton("Notes", page)
         self.notes_button.setStyleSheet(HOVER_PILL_SECONDARY_BUTTON)
@@ -420,11 +411,6 @@ class HoverPill(QWidget):
         return self._elapsed_label.text()
 
     @property
-    def current_track_warning(self) -> str | None:
-        """Current active amber track-disconnected warning, if any."""
-        return self._current_track_warning
-
-    @property
     def countdown_text(self) -> str:
         """Current Auto-Stop Countdown label text."""
         return self._countdown_label.text()
@@ -490,29 +476,17 @@ class HoverPill(QWidget):
         """Update the mini VU level indicator."""
         self.vu_meter.set_levels(mic_level, system_level)
 
-    def set_track_warning(self, warning: str | None) -> None:
-        """Show or hide the subtle amber track-disconnected dot with tooltip."""
-        cleaned = warning.strip() if warning else ""
-        self._current_track_warning = cleaned or None
-        if cleaned:
-            self.track_warning_dot.setToolTip(cleaned)
-            self.track_warning_dot.show()
-        else:
-            self.track_warning_dot.setToolTip("")
-            self.track_warning_dot.hide()
-
     def show_recording(
         self,
         *,
         elapsed_seconds: float | None = None,
         mic_level: float | None = None,
         system_level: float | None = None,
-        track_warning: object = _UNSET,
     ) -> None:
         """Show the active Recording state.
 
         When returning from ``AUTO_STOP_COUNTDOWN`` without explicit overrides,
-        preserves the current elapsed timer, VU levels, and amber track warning.
+        preserves the current elapsed timer and VU levels.
         """
         self._post_stop_timer.stop()
         resuming_from_countdown = self._state is HoverPillState.AUTO_STOP_COUNTDOWN
@@ -532,14 +506,9 @@ class HoverPill(QWidget):
             if system_level is not None
             else (self.vu_meter.system_level if resuming_from_countdown else 0.0)
         )
-        if track_warning is _UNSET:
-            resolved_warning = self._current_track_warning if resuming_from_countdown else None
-        else:
-            resolved_warning = track_warning if isinstance(track_warning, str) else None
 
         self.set_elapsed_seconds(resolved_elapsed)
         self.set_audio_levels(resolved_mic, resolved_sys)
-        self.set_track_warning(resolved_warning)
         self._stack.setCurrentWidget(self._recording_page)
         self._set_state(HoverPillState.RECORDING)
         self._surface_adapter.present(self)
@@ -550,7 +519,6 @@ class HoverPill(QWidget):
         elapsed_seconds: float | None = None,
         mic_level: float | None = None,
         system_level: float | None = None,
-        track_warning: object = _UNSET,
     ) -> None:
         """Update live Recording indicators in place without re-presenting the surface."""
         if elapsed_seconds is not None:
@@ -560,8 +528,6 @@ class HoverPill(QWidget):
                 mic_level if mic_level is not None else self.vu_meter.mic_level,
                 system_level if system_level is not None else self.vu_meter.system_level,
             )
-        if track_warning is not _UNSET:
-            self.set_track_warning(track_warning if isinstance(track_warning, str) else None)
 
     def _on_ignore_app_clicked(self) -> None:
         if self._current_app_name:

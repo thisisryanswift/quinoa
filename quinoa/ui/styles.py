@@ -227,18 +227,6 @@ HOVER_PILL_SECONDARY_BUTTON = """
     }
 """
 
-HOVER_PILL_AMBER_DOT = """
-    QLabel {
-        background-color: #f39c12;
-        border: none;
-        border-radius: 4px;
-        min-width: 8px;
-        max-width: 8px;
-        min-height: 8px;
-        max-height: 8px;
-    }
-"""
-
 HOVER_PILL_RECORDING_DOT = """
     QLabel {
         background-color: #e74c3c;

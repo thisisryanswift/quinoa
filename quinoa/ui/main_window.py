@@ -162,7 +162,6 @@ class MainWindow(QMainWindow):
         self.middle_panel.recording_stopped.connect(self._on_recording_stopped)
         self.middle_panel.silence_detected.connect(self._on_silence_detected)
         self.middle_panel.metadata_changed.connect(self._on_meeting_metadata_changed)
-        self.middle_panel.track_warning_changed.connect(self._on_track_warning_changed)
         self.middle_panel.recording_telemetry.connect(self._on_recording_telemetry)
         self.left_panel.meeting_renamed.connect(self.middle_panel.on_meeting_renamed)
         self.left_panel.meeting_renamed.connect(self._on_meeting_renamed)
@@ -874,12 +873,6 @@ class MainWindow(QMainWindow):
         if self._last_stopped_rec_id:
             self.left_panel.select_meeting(self._last_stopped_rec_id)
             self.middle_panel.load_meeting(self._last_stopped_rec_id)
-
-    def _on_track_warning_changed(self, warning: object) -> None:
-        """Sync amber track-disconnected status to the Hover Pill."""
-        self.hover_pill.update_recording(
-            track_warning=warning if isinstance(warning, str) else None
-        )
 
     def _on_recording_telemetry(
         self, elapsed_seconds: float, mic_level: float, system_level: float
