@@ -230,12 +230,12 @@ HOVER_PILL_SECONDARY_BUTTON = """
 HOVER_PILL_AMBER_DOT = """
     QLabel {
         background-color: #f39c12;
-        border: 1px solid #d68910;
-        border-radius: 5px;
-        min-width: 10px;
-        max-width: 10px;
-        min-height: 10px;
-        max-height: 10px;
+        border: none;
+        border-radius: 4px;
+        min-width: 8px;
+        max-width: 8px;
+        min-height: 8px;
+        max-height: 8px;
     }
 """
 

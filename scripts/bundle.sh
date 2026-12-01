@@ -24,7 +24,7 @@ cat > "$BIN_DEST" <<EOF
 #!/bin/bash
 cd "$PROJECT_ROOT"
 export QT_QPA_PLATFORM=xcb  # Workaround for some Wayland/Qt issues if they arise, or omit for default
-uv run python -m quinoa.main "\$@"
+uv run --no-sync python -m quinoa.main "\$@"
 EOF
 chmod +x "$BIN_DEST"
 
