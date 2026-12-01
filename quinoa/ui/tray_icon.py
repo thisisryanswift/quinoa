@@ -217,7 +217,7 @@ class TrayIconManager(QObject):
         menu = QMenu()
 
         show_action = QAction("Show", self._parent_window)
-        show_action.triggered.connect(self._parent_window.show)
+        show_action.triggered.connect(self._show_main_window)
         menu.addAction(show_action)
 
         self.record_action = QAction("Start Recording", self._parent_window)
@@ -245,14 +245,19 @@ class TrayIconManager(QObject):
         logger.debug("System tray icon initialized")
         return True
 
+    def _show_main_window(self) -> None:
+        """Restore and focus the main window."""
+        self._parent_window.show()
+        self._parent_window.raise_()
+        self._parent_window.activateWindow()
+
     def _on_activated(self, reason):
         """Handle tray icon activation (click)."""
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             if self._parent_window.isVisible():
                 self._parent_window.hide()
             else:
-                self._parent_window.show()
-                self._parent_window.activateWindow()
+                self._show_main_window()
 
     def _quit_application(self):
         """Quit the application (not minimize to tray)."""

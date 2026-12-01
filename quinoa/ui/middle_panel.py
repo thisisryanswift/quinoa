@@ -232,6 +232,8 @@ class MiddlePanel(QWidget):
     recording_state_changed = pyqtSignal(bool)  # is_recording
     metadata_changed = pyqtSignal(str)  # recording_id
     silence_detected = pyqtSignal()  # extended silence during recording
+    track_warning_changed = pyqtSignal(object)  # str | None (amber dropout warning)
+    recording_telemetry = pyqtSignal(float, float, float)  # elapsed_s, mic_level, sys_level
 
     def __init__(
         self,
@@ -255,7 +257,11 @@ class MiddlePanel(QWidget):
         self.current_rec_id: str | None = None
         self.devices: list = []
         self.device_monitor = None
+        self._has_microphone: bool = False
         self._current_mic_id: str | None = None  # Track current mic for mid-recording switches
+        self._disconnected_tracks: dict[str, str] = {}
+        self._last_mic_level: float = 0.0
+        self._last_system_level: float = 0.0
         self._silence_start_time: float | None = None  # When silence was first detected
         self._silence_notified = False  # Whether we've already notified for this silence period
 
@@ -1087,28 +1093,86 @@ class MiddlePanel(QWidget):
         self._auto_transcribe_timer.stop()
 
     def refresh_devices(self):
-        """Refresh the list of available audio devices."""
+        """Refresh the list of available audio devices, defaulting to Follow System Default."""
+        desired_mic_id = (
+            self._current_mic_id if self.recording_session else config.get("mic_device_id", None)
+        )
+        self.mic_combo.blockSignals(True)
         self.mic_combo.clear()
         try:
             self.devices = quinoa_audio.list_devices()
-            default_index = 0
+            mics = [d for d in self.devices if d.device_type == quinoa_audio.DeviceType.Microphone]
 
-            for device in self.devices:
-                if device.device_type == quinoa_audio.DeviceType.Microphone:
+            if mics:
+                self._has_microphone = True
+                default_mic = next((d for d in mics if d.is_default), None)
+                follow_label = (
+                    f"Follow System Default ({default_mic.name})"
+                    if default_mic is not None
+                    else "Follow System Default"
+                )
+                self.mic_combo.addItem(follow_label, None)
+
+                selected_index = 0
+                for device in mics:
                     self.mic_combo.addItem(f"{device.name}", device.id)
-                    if device.is_default:
-                        default_index = self.mic_combo.count() - 1
+                    if desired_mic_id is not None and device.id == desired_mic_id:
+                        selected_index = self.mic_combo.count() - 1
 
-            if self.mic_combo.count() > 0:
-                self.mic_combo.setCurrentIndex(default_index)
+                self.mic_combo.setCurrentIndex(selected_index)
                 self.record_btn.setEnabled(True)
             else:
+                self._has_microphone = False
                 self.mic_combo.addItem("No microphones found", None)
                 self.record_btn.setEnabled(False)
 
         except Exception as e:
             logger.error("Failed to list devices: %s", e)
+            self._has_microphone = False
             self.record_btn.setEnabled(False)
+        finally:
+            self.mic_combo.blockSignals(False)
+
+    def _has_working_default_mic(self) -> bool:
+        """Return True when a non-A2DP default microphone (or any non-A2DP mic) is available."""
+        mics = [d for d in self.devices if d.device_type == quinoa_audio.DeviceType.Microphone]
+        if not mics:
+            return False
+        default_mics = [d for d in mics if d.is_default]
+        candidates = default_mics or mics
+        for device in candidates:
+            profile = getattr(device, "bluetooth_profile", None)
+            is_a2dp = bool(device.is_bluetooth and profile and "a2dp" in profile.lower())
+            if not is_a2dp:
+                return True
+        return False
+
+    def _check_bluetooth_a2dp_warning(self, mic_id: str | None) -> bool:
+        """Return True if recording should proceed; never block in Follow System Default or when a working default mic exists."""
+        if mic_id is None or self._has_working_default_mic():
+            return True
+
+        for device in self.devices:
+            if device.id == mic_id and device.is_bluetooth:
+                profile = getattr(device, "bluetooth_profile", None)
+                if profile and "a2dp" in profile.lower():
+                    reply = QMessageBox.warning(
+                        self,
+                        "Bluetooth Warning",
+                        f"'{device.name}' is in A2DP mode. Mic may not work.\nContinue?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if reply == QMessageBox.StandardButton.No:
+                        return False
+        return True
+
+    @property
+    def current_track_warning(self) -> str | None:
+        """Return combined amber warning text when one or more audio tracks are disconnected."""
+        if not self._disconnected_tracks:
+            return None
+        return "; ".join(self._disconnected_tracks.values())
 
     def load_calendar_event(self, event_id: str):
         """Load an unrecorded calendar event for display."""
@@ -1553,6 +1617,28 @@ class MiddlePanel(QWidget):
         title = event.get("title") if event else None
         return (event_id, title)
 
+    def start_recording_quick(
+        self,
+        *,
+        event_id: str | None = None,
+        title: str | None = None,
+    ) -> bool:
+        """Start recording immediately without modal dialogs (used by Hover Pill)."""
+        if self.recording_session:
+            return False
+        if not self._has_microphone:
+            logger.warning("Cannot start quick recording: no microphones available")
+            return False
+        if not self._check_disk_space():
+            return False
+        self._do_start_recording(event_id, title)
+        return self.recording_session is not None
+
+    def stop_recording(self) -> None:
+        """Stop the current recording session if one is active."""
+        if self.recording_session:
+            self._stop_recording()
+
     def start_recording_for_event(self, event_id: str):
         """Start recording immediately for a specific calendar event (no dialog)."""
         if self.recording_session:
@@ -1565,49 +1651,29 @@ class MiddlePanel(QWidget):
             self._start_recording()
             return
 
+        if not self._has_microphone:
+            QMessageBox.warning(self, "Warning", "No microphones available.")
+            return
+
         if not self._check_disk_space():
             return
 
         mic_id = self.mic_combo.currentData()
-        # Check for Bluetooth A2DP
-        for device in self.devices:
-            if device.id == mic_id and device.is_bluetooth:
-                profile = getattr(device, "bluetooth_profile", None)
-                if profile and "a2dp" in profile.lower():
-                    reply = QMessageBox.warning(
-                        self,
-                        "Bluetooth Warning",
-                        f"'{device.name}' is in A2DP mode. Mic may not work.\nContinue?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    if reply == QMessageBox.StandardButton.No:
-                        return
+        if not self._check_bluetooth_a2dp_warning(mic_id):
+            return
 
         title = event.get("title", "Meeting")
         self._do_start_recording(event_id, title)
 
     def _start_recording(self):
         """Start a new recording session."""
-        mic_id = self.mic_combo.currentData()
-        if not mic_id:
+        if not self._has_microphone:
             QMessageBox.warning(self, "Warning", "Please select a microphone.")
             return
 
-        # Check for Bluetooth A2DP
-        for device in self.devices:
-            if device.id == mic_id and device.is_bluetooth:
-                profile = getattr(device, "bluetooth_profile", None)
-                if profile and "a2dp" in profile.lower():
-                    reply = QMessageBox.warning(
-                        self,
-                        "Bluetooth Warning",
-                        f"'{device.name}' is in A2DP mode. Mic may not work.\nContinue?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    if reply == QMessageBox.StandardButton.No:
-                        return
+        mic_id = self.mic_combo.currentData()
+        if not self._check_bluetooth_a2dp_warning(mic_id):
+            return
 
         if not self._check_disk_space():
             return
@@ -1621,9 +1687,9 @@ class MiddlePanel(QWidget):
 
     def _do_start_recording(self, linked_event_id: str | None, meeting_title: str | None):
         """Internal core logic to start recording."""
-        mic_id = self.mic_combo.currentData()
-        if not mic_id:
+        if not self._has_microphone:
             return
+        mic_id = self.mic_combo.currentData()
 
         try:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1650,12 +1716,17 @@ class MiddlePanel(QWidget):
             self.recording_paused_time = 0
             self.is_paused = False
             self._mode = PanelMode.RECORDING
+            self._disconnected_tracks.clear()
+            self._last_mic_level = 0.0
+            self._last_system_level = 0.0
 
             # Use meeting title if linked, otherwise default
             rec_title = meeting_title if meeting_title else f"Recording {timestamp}"
 
             # Add to DB
-            mic_name = self.mic_combo.currentText()
+            mic_name = (
+                self.mic_combo.currentText() if mic_id is not None else "Follow System Default"
+            )
 
             # Check for existing notes from calendar event
             initial_notes = ""
@@ -1705,6 +1776,7 @@ class MiddlePanel(QWidget):
             self._silence_notified = False
 
             # Emit signals
+            self.track_warning_changed.emit(None)
             self.recording_started.emit(self.current_rec_id)
             self.recording_state_changed.emit(True)
             if self.on_history_changed:
@@ -1754,6 +1826,12 @@ class MiddlePanel(QWidget):
         # Reset recording state safely
         self.recording_session = None
         self._mode = PanelMode.IDLE
+        self._disconnected_tracks.clear()
+        self._last_mic_level = 0.0
+        self._last_system_level = 0.0
+        self.status_label.setStyleSheet("")
+        self.status_label.setToolTip("")
+        self.track_warning_changed.emit(None)
 
         # Stop timers
         self.timer.stop()
@@ -1934,13 +2012,41 @@ class MiddlePanel(QWidget):
         else:
             elapsed = time.time() - self.recording_start_time - self.recording_paused_time
 
+        elapsed = max(0.0, elapsed)
         mins = int(elapsed // 60)
         secs = int(elapsed % 60)
 
         if self.is_paused:
             self.status_label.setText(f"Paused: {mins:02d}:{secs:02d}")
+        elif self._disconnected_tracks:
+            self.status_label.setText(f"Recording: {mins:02d}:{secs:02d} · Reconnecting…")
         else:
             self.status_label.setText(f"Recording: {mins:02d}:{secs:02d}")
+
+        self.recording_telemetry.emit(elapsed, self._last_mic_level, self._last_system_level)
+
+    def _update_track_status_display(self) -> None:
+        """Apply or clear amber status styling in MiddlePanel for disconnected tracks."""
+        warning = self.current_track_warning
+        if warning:
+            self.status_label.setStyleSheet(STATUS_LABEL_PAUSED)
+            self.status_label.setToolTip(warning)
+        elif self.is_paused:
+            self.status_label.setStyleSheet(STATUS_LABEL_PAUSED)
+            self.status_label.setToolTip("")
+        else:
+            self.status_label.setStyleSheet("")
+            self.status_label.setToolTip("")
+        self.track_warning_changed.emit(warning)
+
+    def _revert_mic_combo_to_current(self) -> None:
+        """Revert mic_combo selection to self._current_mic_id (including None)."""
+        for i in range(self.mic_combo.count()):
+            if self.mic_combo.itemData(i) == self._current_mic_id:
+                self.mic_combo.blockSignals(True)
+                self.mic_combo.setCurrentIndex(i)
+                self.mic_combo.blockSignals(False)
+                break
 
     def _poll_recording_events(self):
         """Poll and handle recording events."""
@@ -1951,8 +2057,10 @@ class MiddlePanel(QWidget):
             for event in events:
                 if event.type_ == "levels":
                     if event.mic_level is not None:
+                        self._last_mic_level = float(event.mic_level)
                         self.mic_level_bar.setValue(min(100, int(event.mic_level * 100)))
                     if event.system_level is not None:
+                        self._last_system_level = float(event.system_level)
                         self.sys_level_bar.setValue(min(100, int(event.system_level * 100)))
 
                     # Silence detection (skip when paused)
@@ -1980,7 +2088,7 @@ class MiddlePanel(QWidget):
                     self.is_paused = True
                     self.pause_start_time = time.time()
                     self.pause_btn.setText("Resume")
-                    self.status_label.setStyleSheet(STATUS_LABEL_PAUSED)
+                    self._update_track_status_display()
                     # Reset silence tracking so pause duration isn't counted
                     self._silence_start_time = None
                     self._silence_notified = False
@@ -1988,7 +2096,7 @@ class MiddlePanel(QWidget):
                     self.is_paused = False
                     self.recording_paused_time += time.time() - self.pause_start_time
                     self.pause_btn.setText("Pause")
-                    self.status_label.setStyleSheet("")  # Reset to default
+                    self._update_track_status_display()
                     # Reset silence tracking to start fresh after resume
                     self._silence_start_time = None
                     self._silence_notified = False
@@ -1997,25 +2105,46 @@ class MiddlePanel(QWidget):
                 elif event.type_ == "error":
                     self._handle_audio_error(event.message)
                 elif event.type_ == "pipewire_disconnected":
+                    self._disconnected_tracks["pipewire"] = "Audio server reconnecting…"
                     self.status_label.setText("Reconnecting...")
-                    self.status_label.setStyleSheet(STATUS_LABEL_PAUSED)
+                    self._update_track_status_display()
+                elif event.type_ == "track_disconnected":
+                    track = getattr(event, "track", None) or "audio"
+                    track_label = (
+                        "Microphone"
+                        if track == "mic"
+                        else "System audio"
+                        if track == "system"
+                        else track
+                    )
+                    reason = (
+                        getattr(event, "message", None)
+                        or f"{track_label} disconnected — reconnecting"
+                    )
+                    self._disconnected_tracks[track] = reason
+                    logger.warning("Audio track disconnected (%s): %s", track, reason)
+                    self._update_track_status_display()
+                elif event.type_ == "track_connected":
+                    track = getattr(event, "track", None) or "audio"
+                    self._disconnected_tracks.pop(track, None)
+                    self._disconnected_tracks.pop("pipewire", None)
+                    logger.info(
+                        "Audio track connected (%s): %s",
+                        track,
+                        getattr(event, "device_id", None),
+                    )
+                    self._update_track_status_display()
                 elif event.type_ == "started":
+                    self._disconnected_tracks.clear()
                     self.status_label.setText("Recording...")
-                    self.status_label.setStyleSheet("")  # Reset to default
+                    self._update_track_status_display()
                 elif event.type_ == "mic_switched":
                     new_id = event.device_id
                     self._current_mic_id = new_id
-                    logger.info("Mic switched to: %s", new_id)
+                    logger.info("Mic switched to: %s", new_id or "Follow System Default")
                 elif event.type_ == "mic_switch_failed":
                     logger.warning("Mic switch failed: %s", event.message)
-                    # Revert combo to current mic
-                    if self._current_mic_id:
-                        for i in range(self.mic_combo.count()):
-                            if self.mic_combo.itemData(i) == self._current_mic_id:
-                                self.mic_combo.blockSignals(True)
-                                self.mic_combo.setCurrentIndex(i)
-                                self.mic_combo.blockSignals(False)
-                                break
+                    self._revert_mic_combo_to_current()
         except Exception as e:
             logger.error("Error polling events: %s", e)
 
@@ -2033,29 +2162,31 @@ class MiddlePanel(QWidget):
             except Exception as e:
                 logger.error("Error polling device events: %s", e)
 
+    def poll_device_events(self) -> None:
+        """Public wrapper to poll PipeWire device hot-plug events."""
+        self._poll_device_events()
+
     def _on_mic_combo_changed(self, index: int):
-        """Handle mic combo selection change - switch mic if recording."""
-        if not self.recording_session:
-            return  # Not recording, nothing to do
+        """Handle mic combo selection change - persist routing choice and switch mic if recording."""
+        if not self._has_microphone or index < 0:
+            return
 
         new_mic_id = self.mic_combo.itemData(index)
-        if not new_mic_id or new_mic_id == self._current_mic_id:
-            return  # Same mic or no mic selected
+        config.set("mic_device_id", new_mic_id)
 
-        # Switch mic mid-recording
+        if not self.recording_session:
+            return
+
+        if new_mic_id == self._current_mic_id:
+            return
+
+        # Switch mic mid-recording (None switches back to Follow System Default)
         try:
             self.recording_session.switch_mic(new_mic_id)
-            logger.info("Requesting mic switch to: %s", new_mic_id)
+            logger.info("Requesting mic switch to: %s", new_mic_id or "Follow System Default")
         except Exception as e:
             logger.error("Failed to switch mic: %s", e)
-            # Revert combo to current mic
-            if self._current_mic_id:
-                for i in range(self.mic_combo.count()):
-                    if self.mic_combo.itemData(i) == self._current_mic_id:
-                        self.mic_combo.blockSignals(True)
-                        self.mic_combo.setCurrentIndex(i)
-                        self.mic_combo.blockSignals(False)
-                        break
+            self._revert_mic_combo_to_current()
 
     def _handle_audio_error(self, error_msg: str):
         """Handle audio errors."""

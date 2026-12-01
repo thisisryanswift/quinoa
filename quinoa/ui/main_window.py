@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import Qt, QThread, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import QMainWindow, QMessageBox, QSplitter
+from PyQt6.QtWidgets import QApplication, QMainWindow, QMessageBox, QSplitter
 
+from quinoa.audio.call_controller import CallController, CallState, CallStatus
 from quinoa.audio.compression_worker import CompressionWorker
 from quinoa.calendar import is_authenticated as calendar_is_authenticated
 from quinoa.calendar.notification_worker import NotificationWorker
@@ -15,6 +16,7 @@ from quinoa.calendar.sync_worker import CalendarSyncWorker
 from quinoa.calendar.utils import parse_attendee_names
 from quinoa.config import config
 from quinoa.constants import (
+    CALL_POLL_INTERVAL_MS,
     FILE_SEARCH_DELAY_MS,
     LEFT_PANEL_MIN_WIDTH,
     LEFT_PANEL_WIDTH,
@@ -30,6 +32,7 @@ from quinoa.search.sync_worker import SyncWorker
 from quinoa.storage.database import Database
 from quinoa.transcription.manager import TranscriptionManager
 from quinoa.ui.calendar_panel import CalendarPanel
+from quinoa.ui.hover_pill import HoverPill, HoverPillState
 from quinoa.ui.middle_panel import MiddlePanel
 from quinoa.ui.right_panel import RightPanel
 from quinoa.ui.settings_dialog import SettingsDialog
@@ -100,6 +103,29 @@ class MainWindow(QMainWindow):
         # Guard to ensure cleanup only runs once during shutdown
         self._shutdown_started = False
 
+        # Last stopped recording ID (used by Hover Pill post-stop [Open] action)
+        self._last_stopped_rec_id: str | None = None
+
+        # PipeWire Call lifecycle controller (ADR 0001)
+        self.call_controller = CallController(
+            meeting_provider=self.db.get_todays_calendar_events,
+            on_auto_stop=self._on_call_auto_stop,
+            on_call_detected_changed=self._on_call_detected_changed,
+        )
+
+        # Hover Pill compact floating overlay (ADR 0003)
+        self.hover_pill = HoverPill()
+        self.hover_pill.record_requested.connect(self._on_hover_pill_record_requested)
+        self.hover_pill.dismiss_requested.connect(self._on_hover_pill_dismiss_requested)
+        self.hover_pill.ignore_app_requested.connect(self._on_hover_pill_ignore_app_requested)
+        self.hover_pill.stop_requested.connect(self._on_hover_pill_stop_requested)
+        self.hover_pill.notes_requested.connect(self._on_hover_pill_notes_requested)
+        self.hover_pill.keep_recording_requested.connect(
+            self._on_hover_pill_keep_recording_requested
+        )
+        self.hover_pill.stop_now_requested.connect(self._on_hover_pill_stop_now_requested)
+        self.hover_pill.open_requested.connect(self._on_hover_pill_open_requested)
+
         # Create main splitter (horizontal, 3 columns)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setHandleWidth(6)
@@ -126,6 +152,8 @@ class MainWindow(QMainWindow):
         self.middle_panel.recording_stopped.connect(self._on_recording_stopped)
         self.middle_panel.silence_detected.connect(self._on_silence_detected)
         self.middle_panel.metadata_changed.connect(self._on_meeting_metadata_changed)
+        self.middle_panel.track_warning_changed.connect(self._on_track_warning_changed)
+        self.middle_panel.recording_telemetry.connect(self._on_recording_telemetry)
         self.left_panel.meeting_renamed.connect(self.middle_panel.on_meeting_renamed)
         self.left_panel.meeting_renamed.connect(self._on_meeting_renamed)
         self.splitter.addWidget(self.middle_panel)
@@ -180,6 +208,11 @@ class MainWindow(QMainWindow):
         # Initialize compression worker for background WAV -> FLAC conversion
         self._init_compression_worker()
 
+        # Persistent background polling timer for PipeWire Call detection & device hotplug
+        self._call_poll_timer = QTimer(self)
+        self._call_poll_timer.timeout.connect(self._poll_call_lifecycle)
+        self._call_poll_timer.start(CALL_POLL_INTERVAL_MS)
+
     def _setup_shortcuts(self):
         """Setup keyboard shortcuts."""
         # Start/Stop Recording (Ctrl+R)
@@ -227,6 +260,11 @@ class MainWindow(QMainWindow):
         if self._shutdown_started:
             return
         self._shutdown_started = True
+
+        # Stop Call lifecycle polling and close Hover Pill overlay
+        self._call_poll_timer.stop()
+        self.hover_pill.hide_pill()
+        self.hover_pill.close()
 
         try:
             self.middle_panel.stop_recording_for_shutdown()
@@ -385,7 +423,11 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            self._notification_worker = NotificationWorker(self.db)
+            self._notification_worker = NotificationWorker(
+                self.db,
+                call_detected_provider=self.call_controller.is_call_detected,
+            )
+            self._notification_worker.set_call_detected(self.call_controller.is_call_detected())
             self._notification_worker.notify.connect(self._on_meeting_notification)
             self._notification_worker.recording_reminder.connect(self._on_recording_reminder)
 
@@ -667,9 +709,110 @@ class MainWindow(QMainWindow):
         """Handle history changes."""
         self.left_panel.refresh()
 
+    def _sync_hover_pill_from_call_status(self, status: CallStatus) -> None:
+        """Apply a CallStatus snapshot to the Hover Pill without redundant re-presents."""
+        if status.state is CallState.CALL_ACTIVE and status.should_prompt:
+            if self.hover_pill.state is not HoverPillState.CALL_PROMPT:
+                meeting_link = self.call_controller.resolve_meeting_link()
+                self.hover_pill.apply_call_status(status, meeting_link=meeting_link)
+            return
+        self.hover_pill.apply_call_status(status)
+
+    def _poll_call_lifecycle(self) -> None:
+        """Poll PipeWire stream events and advance Call/Auto-Stop timers."""
+        if self._shutdown_started:
+            return
+        if not self.middle_panel.is_recording:
+            poll_devices = getattr(self.middle_panel, "poll_device_events", None)
+            if poll_devices is not None:
+                poll_devices()
+        device_monitor = getattr(self.middle_panel, "device_monitor", None)
+        status = self.call_controller.poll(device_monitor)
+        self._sync_hover_pill_from_call_status(status)
+
+    def _on_call_detected_changed(self, detected: bool) -> None:
+        """Feed Call-detected state to NotificationWorker to suppress redundant toasts."""
+        if self._notification_worker is not None:
+            self._notification_worker.set_call_detected(detected)
+
+    def _on_call_auto_stop(self) -> None:
+        """Auto-stop Recording when the 15s Auto-Stop Countdown elapses."""
+        if self.middle_panel.is_recording:
+            self.middle_panel.stop_recording()
+
+    def _on_hover_pill_record_requested(self) -> None:
+        """Start Recording immediately from the Hover Pill with zero-friction Meeting auto-link."""
+        if self.middle_panel.is_recording:
+            return
+        meeting_link = self.call_controller.resolve_meeting_link()
+        self.middle_panel.start_recording_quick(
+            event_id=meeting_link.event_id,
+            title=meeting_link.title,
+        )
+
+    def _on_hover_pill_dismiss_requested(self) -> None:
+        """Dismiss the Hover Pill prompt for the remainder of the current Call."""
+        status = self.call_controller.dismiss_prompt()
+        self._sync_hover_pill_from_call_status(status)
+
+    def _on_hover_pill_ignore_app_requested(self, app_name: str) -> None:
+        """Add the active Call's application to the Call Ignore List and hide the prompt."""
+        status = self.call_controller.add_ignored_app(app_name)
+        self._sync_hover_pill_from_call_status(status)
+
+    def _on_hover_pill_stop_requested(self) -> None:
+        """Stop Recording from the Hover Pill."""
+        if self.middle_panel.is_recording:
+            self.middle_panel.stop_recording()
+
+    def _on_hover_pill_stop_now_requested(self) -> None:
+        """Stop Recording immediately from the Auto-Stop Countdown."""
+        if self.middle_panel.is_recording:
+            self.middle_panel.stop_recording()
+
+    def _on_hover_pill_keep_recording_requested(self) -> None:
+        """Cancel the Auto-Stop Countdown and continue Recording."""
+        status = self.call_controller.keep_recording()
+        self._sync_hover_pill_from_call_status(status)
+
+    def _on_hover_pill_notes_requested(self) -> None:
+        """Bring up the main window and focus the notes editor."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.middle_panel.focus_notes()
+
+    def _on_hover_pill_open_requested(self) -> None:
+        """Open the main window and navigate to the just-stopped Recording."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if self._last_stopped_rec_id:
+            self.left_panel.select_meeting(self._last_stopped_rec_id)
+            self.middle_panel.load_meeting(self._last_stopped_rec_id)
+
+    def _on_track_warning_changed(self, warning: object) -> None:
+        """Sync amber track-disconnected status to the Hover Pill."""
+        self.hover_pill.update_recording(
+            track_warning=warning if isinstance(warning, str) else None
+        )
+
+    def _on_recording_telemetry(
+        self, elapsed_seconds: float, mic_level: float, system_level: float
+    ) -> None:
+        """Sync live elapsed timer and VU levels to the Hover Pill."""
+        if self.hover_pill.state is HoverPillState.RECORDING:
+            self.hover_pill.update_recording(
+                elapsed_seconds=elapsed_seconds,
+                mic_level=mic_level,
+                system_level=system_level,
+            )
+
     def _on_recording_state_changed(self, is_recording: bool):
         """Handle recording state changes."""
         self.tray_manager.set_recording_state(is_recording)
+        status = self.call_controller.set_recording_active(is_recording)
+        self._sync_hover_pill_from_call_status(status)
 
     def _on_recording_started(self, rec_id: str):
         """Handle recording started."""
@@ -679,7 +822,12 @@ class MainWindow(QMainWindow):
 
     def _on_recording_stopped(self, rec_id: str):
         """Handle recording stopped."""
+        self._last_stopped_rec_id = rec_id
         self.left_panel.refresh()
+        if not self._shutdown_started and not self._quitting:
+            will_transcribe = bool(config.get("auto_transcribe", True) and config.get("api_key"))
+            status_text = "Saved · Transcribing…" if will_transcribe else "Saved"
+            self.hover_pill.show_post_stop(status_text=status_text)
 
     def _on_meeting_metadata_changed(self, rec_id: str):
         """Handle meeting metadata changes (title, speakers, notes)."""
@@ -769,3 +917,7 @@ class MainWindow(QMainWindow):
         self._quitting = True
         self._cleanup_for_exit()
         a0.accept()
+
+        app = QApplication.instance()
+        if isinstance(app, QApplication) and not app.quitOnLastWindowClosed():
+            app.quit()
