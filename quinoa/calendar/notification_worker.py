@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 from PyQt6.QtCore import QMutex, QThread, QWaitCondition, pyqtSignal
@@ -34,11 +35,19 @@ class NotificationWorker(QThread):
     notify = pyqtSignal(str, str, int)  # title, message, duration_ms
     recording_reminder = pyqtSignal(str, str)  # event_id, meeting_title
 
-    def __init__(self, db: Database, parent: QThread | None = None):
+    def __init__(
+        self,
+        db: Database,
+        parent: QThread | None = None,
+        *,
+        call_detected_provider: Callable[[], bool] | None = None,
+    ):
         super().__init__(parent)
         self.db = db
         self._running = False
         self._is_recording = False
+        self._call_detected = False
+        self._call_detected_provider = call_detected_provider
         self._mutex = QMutex()
         self._wake_condition = QWaitCondition()
 
@@ -74,6 +83,12 @@ class NotificationWorker(QThread):
         """Update the recording state (called from main thread)."""
         self._mutex.lock()
         self._is_recording = is_recording
+        self._mutex.unlock()
+
+    def set_call_detected(self, is_call_detected: bool) -> None:
+        """Update whether an external Call is currently detected (called from main thread)."""
+        self._mutex.lock()
+        self._call_detected = is_call_detected
         self._mutex.unlock()
 
     def _reset_daily_state(self) -> None:
@@ -178,11 +193,14 @@ class NotificationWorker(QThread):
         if recording_id is not None:
             return
 
-        # Currently recording — no reminder needed
+        # Currently recording or Call already detected — suppress redundant reminder
         self._mutex.lock()
         is_recording = self._is_recording
+        call_detected = self._call_detected
         self._mutex.unlock()
-        if is_recording:
+        if not call_detected and self._call_detected_provider is not None:
+            call_detected = bool(self._call_detected_provider())
+        if is_recording or call_detected:
             return
 
         # Check if meeting started + grace period has elapsed
