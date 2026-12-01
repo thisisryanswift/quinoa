@@ -137,6 +137,7 @@ class HoverPillState(Enum):
     RECORDING = "recording"
     AUTO_STOP_COUNTDOWN = "auto_stop_countdown"
     POST_STOP = "post_stop"
+    ERROR = "error"
 
 
 class HoverPill(QWidget):
@@ -168,6 +169,8 @@ class HoverPill(QWidget):
         self._post_stop_duration_ms = max(0, post_stop_duration_ms)
         self._state = HoverPillState.HIDDEN
         self._current_app_name: str | None = None
+        self._current_track_warning: str | None = None
+        self._elapsed_seconds: float = 0.0
 
         self._post_stop_timer = QTimer(self)
         self._post_stop_timer.setSingleShot(True)
@@ -199,10 +202,12 @@ class HoverPill(QWidget):
         self._recording_page = self._build_recording_page()
         self._countdown_page = self._build_countdown_page()
         self._post_stop_page = self._build_post_stop_page()
+        self._error_page = self._build_error_page()
         self._stack.addWidget(self._call_prompt_page)
         self._stack.addWidget(self._recording_page)
         self._stack.addWidget(self._countdown_page)
         self._stack.addWidget(self._post_stop_page)
+        self._stack.addWidget(self._error_page)
 
     def _build_call_prompt_page(self) -> QWidget:
         page = QWidget(self._stack)
@@ -313,6 +318,29 @@ class HoverPill(QWidget):
 
         return page
 
+    def _build_error_page(self) -> QWidget:
+        page = QWidget(self._stack)
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        error_dot = QLabel(page)
+        error_dot.setStyleSheet(HOVER_PILL_RECORDING_DOT)
+        error_dot.setToolTip("Recording error")
+        layout.addWidget(error_dot)
+
+        self._error_label = QLabel("Recording failed", page)
+        self._error_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self._error_label)
+
+        self.error_dismiss_button = QPushButton("Dismiss", page)
+        self.error_dismiss_button.setStyleSheet(HOVER_PILL_SECONDARY_BUTTON)
+        self.error_dismiss_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.error_dismiss_button.clicked.connect(self.hide_pill)
+        layout.addWidget(self.error_dismiss_button)
+
+        return page
+
     @property
     def state(self) -> HoverPillState:
         """Current Hover Pill UI state."""
@@ -334,6 +362,11 @@ class HoverPill(QWidget):
         return self._elapsed_label.text()
 
     @property
+    def current_track_warning(self) -> str | None:
+        """Current active amber track-disconnected warning, if any."""
+        return self._current_track_warning
+
+    @property
     def countdown_text(self) -> str:
         """Current Auto-Stop Countdown label text."""
         return self._countdown_label.text()
@@ -342,6 +375,11 @@ class HoverPill(QWidget):
     def post_stop_text(self) -> str:
         """Current Post-stop confirmation label text."""
         return self._post_stop_label.text()
+
+    @property
+    def error_text(self) -> str:
+        """Current error state label text."""
+        return self._error_label.text()
 
     @property
     def post_stop_duration_ms(self) -> int:
@@ -374,9 +412,21 @@ class HoverPill(QWidget):
         self._surface_adapter.present(self)
         self._post_stop_timer.start(self._post_stop_duration_ms)
 
+    def show_error(self, message: str) -> None:
+        """Show a clear failure state on the Hover Pill before auto-hiding."""
+        self._post_stop_timer.stop()
+        cleaned = message.strip() if message else "Recording error"
+        self._error_label.setText(cleaned)
+        self._error_label.setToolTip(cleaned)
+        self._stack.setCurrentWidget(self._error_page)
+        self._set_state(HoverPillState.ERROR)
+        self._surface_adapter.present(self)
+        self._post_stop_timer.start(self._post_stop_duration_ms)
+
     def set_elapsed_seconds(self, seconds: float) -> None:
         """Update the live elapsed Recording timer text."""
-        self._elapsed_label.setText(format_elapsed_time(seconds))
+        self._elapsed_seconds = max(0.0, float(seconds))
+        self._elapsed_label.setText(format_elapsed_time(self._elapsed_seconds))
 
     def set_audio_levels(self, mic_level: float, system_level: float = 0.0) -> None:
         """Update the mini VU level indicator."""
@@ -385,6 +435,7 @@ class HoverPill(QWidget):
     def set_track_warning(self, warning: str | None) -> None:
         """Show or hide the subtle amber track-disconnected dot with tooltip."""
         cleaned = warning.strip() if warning else ""
+        self._current_track_warning = cleaned or None
         if cleaned:
             self.track_warning_dot.setToolTip(cleaned)
             self.track_warning_dot.show()
@@ -395,16 +446,42 @@ class HoverPill(QWidget):
     def show_recording(
         self,
         *,
-        elapsed_seconds: float = 0.0,
-        mic_level: float = 0.0,
-        system_level: float = 0.0,
-        track_warning: str | None = None,
+        elapsed_seconds: float | None = None,
+        mic_level: float | None = None,
+        system_level: float | None = None,
+        track_warning: object = _UNSET,
     ) -> None:
-        """Show the active Recording state."""
+        """Show the active Recording state.
+
+        When returning from ``AUTO_STOP_COUNTDOWN`` without explicit overrides,
+        preserves the current elapsed timer, VU levels, and amber track warning.
+        """
         self._post_stop_timer.stop()
-        self.set_elapsed_seconds(elapsed_seconds)
-        self.set_audio_levels(mic_level, system_level)
-        self.set_track_warning(track_warning)
+        resuming_from_countdown = self._state is HoverPillState.AUTO_STOP_COUNTDOWN
+
+        resolved_elapsed = (
+            elapsed_seconds
+            if elapsed_seconds is not None
+            else (self._elapsed_seconds if resuming_from_countdown else 0.0)
+        )
+        resolved_mic = (
+            mic_level
+            if mic_level is not None
+            else (self.vu_meter.mic_level if resuming_from_countdown else 0.0)
+        )
+        resolved_sys = (
+            system_level
+            if system_level is not None
+            else (self.vu_meter.system_level if resuming_from_countdown else 0.0)
+        )
+        if track_warning is _UNSET:
+            resolved_warning = self._current_track_warning if resuming_from_countdown else None
+        else:
+            resolved_warning = track_warning if isinstance(track_warning, str) else None
+
+        self.set_elapsed_seconds(resolved_elapsed)
+        self.set_audio_levels(resolved_mic, resolved_sys)
+        self.set_track_warning(resolved_warning)
         self._stack.setCurrentWidget(self._recording_page)
         self._set_state(HoverPillState.RECORDING)
         self._surface_adapter.present(self)
@@ -494,6 +571,8 @@ class HoverPill(QWidget):
             return
 
         if status.state is CallState.CALL_ACTIVE and status.should_prompt:
+            if self._state is HoverPillState.ERROR:
+                return
             meeting_title = (
                 meeting_link.title
                 if meeting_link is not None and not meeting_link.is_impromptu
@@ -505,6 +584,6 @@ class HoverPill(QWidget):
             )
             return
 
-        # Keep an active post-stop confirmation visible until its 5s timer expires.
-        if self._state is not HoverPillState.POST_STOP:
+        # Keep an active post-stop confirmation or error notice visible until its timer expires.
+        if self._state not in (HoverPillState.POST_STOP, HoverPillState.ERROR):
             self.hide_pill()

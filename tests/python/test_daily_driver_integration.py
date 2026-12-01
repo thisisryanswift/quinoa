@@ -90,6 +90,71 @@ def test_autostart_respects_hidden_or_disabled_flags(tmp_path: Path) -> None:
     assert is_autostart_enabled(path=desktop_path) is False
 
 
+def test_autostart_prefers_stable_installed_quinoa_over_transient_venv_executable(
+    tmp_path: Path,
+) -> None:
+    """Autostart Exec resolution prefers a stable installed quinoa binary over transient venv paths."""
+    from quinoa.autostart import resolve_exec_command
+
+    venv_bin = tmp_path / "worktrees" / "session" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_quinoa = venv_bin / "quinoa"
+    venv_quinoa.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_quinoa.chmod(0o755)
+    venv_python = venv_bin / "python"
+    venv_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_python.chmod(0o755)
+
+    stable_bin = tmp_path / "home" / ".local" / "bin"
+    stable_bin.mkdir(parents=True)
+    stable_quinoa = stable_bin / "quinoa"
+    stable_quinoa.write_text("#!/bin/sh\n", encoding="utf-8")
+    stable_quinoa.chmod(0o755)
+
+    # Even when .venv/bin appears first in PATH, prefer the stable ~/.local/bin/quinoa launcher
+    env_with_both = {
+        "PATH": f"{venv_bin}:{stable_bin}",
+        "VIRTUAL_ENV": str(tmp_path / "worktrees" / "session" / ".venv"),
+    }
+    cmd = resolve_exec_command(
+        env=env_with_both,
+        home=tmp_path / "home",
+        executable=str(venv_python),
+    )
+    assert cmd == str(stable_quinoa)
+
+    # Even when PATH only contains the venv, still find stable ~/.local/bin/quinoa
+    env_venv_only = {
+        "PATH": str(venv_bin),
+        "VIRTUAL_ENV": str(tmp_path / "worktrees" / "session" / ".venv"),
+    }
+    cmd_from_home = resolve_exec_command(
+        env=env_venv_only,
+        home=tmp_path / "home",
+        executable=str(venv_python),
+    )
+    assert cmd_from_home == str(stable_quinoa)
+
+    # When no stable binary exists anywhere, fall back to PATH quinoa, then python -m quinoa.main
+    stable_quinoa.unlink()
+    cmd_fallback_venv = resolve_exec_command(
+        env=env_venv_only,
+        home=tmp_path / "home",
+        executable=str(venv_python),
+        standard_bin_dirs=(),
+    )
+    assert cmd_fallback_venv == str(venv_quinoa)
+
+    venv_quinoa.unlink()
+    cmd_fallback_python = resolve_exec_command(
+        env=env_venv_only,
+        home=tmp_path / "home",
+        executable=str(venv_python),
+        standard_bin_dirs=(),
+    )
+    assert cmd_fallback_python == f"{venv_python} -m quinoa.main"
+
+
 # ---------------------------------------------------------------------------
 # Slice 2: Follow System Default, no A2DP false blocking, track-disconnected amber
 # ---------------------------------------------------------------------------
@@ -258,7 +323,9 @@ def test_middle_panel_manual_mic_override_and_switch_back_to_follow_default(
 def test_middle_panel_does_not_block_on_bluetooth_a2dp_when_default_mic_works(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Bluetooth A2DP devices never trigger a blocking warning when a working default mic exists."""
+    """Follow System Default skips A2DP warning when default mic works; manual A2DP override warns."""
+    from PyQt6.QtWidgets import QMessageBox
+
     from quinoa.ui import middle_panel as mp
 
     devices = [
@@ -277,22 +344,30 @@ def test_middle_panel_does_not_block_on_bluetooth_a2dp_when_default_mic_works(
     fake_session.poll_events.return_value = []
     monkeypatch.setattr(mp.quinoa_audio, "start_recording", lambda _cfg: fake_session)
     mock_qmb = MagicMock()
+    mock_qmb.StandardButton = QMessageBox.StandardButton
     monkeypatch.setattr(mp, "QMessageBox", mock_qmb)
 
     try:
-        # Follow System Default never blocks
+        # Follow System Default never blocks when a working default mic exists
         panel.toggle_recording()
         assert panel.is_recording is True
         assert mock_qmb.warning.call_count == 0
         panel.toggle_recording()
 
-        # Even if BT A2DP device is selected while a working default mic exists, no false block
+        # Explicitly selecting a manual Bluetooth A2DP mic MUST warn even if another mic exists
         bt_idx = panel.mic_combo.findData("bt_headset")
         assert bt_idx >= 0
         panel.mic_combo.setCurrentIndex(bt_idx)
+
+        mock_qmb.warning.return_value = QMessageBox.StandardButton.No
+        panel.toggle_recording()
+        assert panel.is_recording is False
+        assert mock_qmb.warning.call_count == 1
+
+        mock_qmb.warning.return_value = QMessageBox.StandardButton.Yes
         panel.toggle_recording()
         assert panel.is_recording is True
-        assert mock_qmb.warning.call_count == 0
+        assert mock_qmb.warning.call_count == 2
     finally:
         panel.stop_recording_for_shutdown()
         panel.stop_device_monitor()
@@ -443,12 +518,9 @@ class _FakeNotificationWorker(QObject):
         self,
         db: object,
         parent: object | None = None,
-        *,
-        call_detected_provider: object | None = None,
     ) -> None:
         super().__init__()
         self.db = db
-        self.call_detected_provider = call_detected_provider
         self.call_detected_updates: list[bool] = []
         self.recording_state_updates: list[bool] = []
 
@@ -636,6 +708,9 @@ def test_hover_pill_main_window_full_call_recording_sync_and_post_stop(
 
         clock.advance(15.5)
         window._poll_call_lifecycle()
+        # Deferred via QTimer.singleShot(0, ...) — does not mutate CallController inside tick()
+        assert window.middle_panel.is_recording is True
+        qapp.processEvents()
         assert window.middle_panel.is_recording is False
         assert window.middle_panel._auto_transcribe_timer.isActive() is True
         assert window.hover_pill.state is HoverPillState.POST_STOP
@@ -683,6 +758,69 @@ def test_hover_pill_ignore_app_and_dismiss_flow(
         window.request_quit()
 
 
+def test_hover_pill_shows_error_on_stop_finalization_failure_instead_of_saved(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Failed stop_recording (e.g. disk full) shows ERROR on Hover Pill, never 'Saved · Transcribing…'."""
+    window, _store, _db, monitor, fake_session, _configs, clock = _build_integrated_main_window(
+        monkeypatch, tmp_path
+    )
+    try:
+        window.hide()
+        monitor.inject_stream_started(301, application_name="Google Chrome")
+        window._poll_call_lifecycle()
+        clock.advance(3.1)
+        window._poll_call_lifecycle()
+        window.hover_pill.record_button.click()
+        assert window.middle_panel.is_recording is True
+        assert window.hover_pill.state is HoverPillState.RECORDING
+
+        fake_session.stop.side_effect = RuntimeError("No space left on device")
+        window.hover_pill.stop_button.click()
+
+        assert window.middle_panel.is_recording is False
+        assert window.hover_pill.state is HoverPillState.ERROR
+        assert "No space left on device" in window.hover_pill.error_text
+        assert "Saved" not in window.hover_pill.error_text
+        assert "Transcribing" not in window.hover_pill.error_text
+    finally:
+        window.request_quit()
+
+
+def test_hover_pill_surfaces_quick_start_failure_error(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Failed start_recording_quick surfaces a clear error on the Hover Pill instead of failing silently."""
+    from quinoa.ui import middle_panel as mp
+
+    window, _store, _db, monitor, _fake_session, _configs, clock = _build_integrated_main_window(
+        monkeypatch, tmp_path
+    )
+    try:
+        window.hide()
+        monitor.inject_stream_started(302, application_name="Google Chrome")
+        window._poll_call_lifecycle()
+        clock.advance(3.1)
+        window._poll_call_lifecycle()
+        assert window.hover_pill.state is HoverPillState.CALL_PROMPT
+
+        def _failing_start(_cfg: object) -> object:
+            raise RuntimeError("PipeWire stream refused")
+
+        monkeypatch.setattr(mp.quinoa_audio, "start_recording", _failing_start)
+        window.hover_pill.record_button.click()
+
+        assert window.middle_panel.is_recording is False
+        assert window.hover_pill.state is HoverPillState.ERROR
+        assert "PipeWire stream refused" in window.hover_pill.error_text
+
+        # Subsequent call lifecycle poll must not immediately clobber the error banner
+        window._poll_call_lifecycle()
+        assert window.hover_pill.state is HoverPillState.ERROR
+    finally:
+        window.request_quit()
+
+
 def test_close_minimizes_to_tray_keeping_call_detection_alive_while_quit_stops_it(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -712,14 +850,98 @@ def test_close_minimizes_to_tray_keeping_call_detection_alive_while_quit_stops_i
 
 
 def test_cli_minimized_flag_and_start_minimized_helper() -> None:
-    """--minimized CLI flag starts hidden only when system tray is available."""
+    """--minimized CLI flag always starts minimized even if StatusNotifier tray is not ready yet."""
     from quinoa.main import parse_args, should_start_minimized
 
     args = parse_args(["--minimized"])
     assert args.minimized is True
     assert should_start_minimized(args.minimized, tray_visible=True) is True
-    assert should_start_minimized(args.minimized, tray_visible=False) is False
+    assert should_start_minimized(args.minimized, tray_visible=False) is True
     assert should_start_minimized(False, tray_visible=True) is False
+
+
+def test_minimized_startup_handles_plasma_tray_race_with_bounded_retry(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--minimized disables quitOnLastWindowClosed, keeps window hidden, and retries tray setup."""
+    from PyQt6.QtCore import QEventLoop, QTimer
+
+    from quinoa.main import configure_startup_window
+
+    window, _store, _db, _monitor, _fake_session, _configs, _clock = _build_integrated_main_window(
+        monkeypatch, tmp_path
+    )
+    original_quit_on_close = qapp.quitOnLastWindowClosed()
+    qapp.setQuitOnLastWindowClosed(True)
+
+    attempts = {"count": 0}
+    window.tray_manager._visible = False
+
+    def _delayed_setup() -> bool:
+        attempts["count"] += 1
+        if attempts["count"] >= 3:
+            window.tray_manager._visible = True
+            return True
+        return False
+
+    window.tray_manager.setup = _delayed_setup
+
+    try:
+        configure_startup_window(
+            qapp,
+            window,
+            minimized=True,
+            tray_retry_interval_ms=10,
+            tray_max_retries=6,
+        )
+        assert qapp.quitOnLastWindowClosed() is False
+        assert window.isVisible() is False
+        assert window._tray_retry_timer.isActive() is True
+
+        loop = QEventLoop()
+        QTimer.singleShot(120, loop.quit)
+        loop.exec()
+
+        assert attempts["count"] == 3
+        assert window.tray_manager.is_visible() is True
+        assert window._tray_retry_timer.isActive() is False
+        assert window.isVisible() is False
+    finally:
+        qapp.setQuitOnLastWindowClosed(original_quit_on_close)
+        window.request_quit()
+
+
+def test_tray_retry_timer_is_bounded_when_tray_never_becomes_available(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Tray readiness retry stops cleanly after max_retries if tray never appears."""
+    from PyQt6.QtCore import QEventLoop, QTimer
+
+    window, _store, _db, _monitor, _fake_session, _configs, _clock = _build_integrated_main_window(
+        monkeypatch, tmp_path
+    )
+    attempts = {"count": 0}
+    window.tray_manager._visible = False
+
+    def _always_fail() -> bool:
+        attempts["count"] += 1
+        return False
+
+    window.tray_manager.setup = _always_fail
+
+    try:
+        ready = window.ensure_tray_ready(retry_interval_ms=10, max_retries=3)
+        assert ready is False
+        assert window._tray_retry_timer.isActive() is True
+
+        loop = QEventLoop()
+        QTimer.singleShot(120, loop.quit)
+        loop.exec()
+
+        assert attempts["count"] == 3
+        assert window._tray_retry_timer.isActive() is False
+    finally:
+        window.request_quit()
 
 
 # ---------------------------------------------------------------------------
@@ -841,3 +1063,84 @@ def test_settings_dialog_call_ignore_list_add_dedupe_remove_and_persist(
         assert store.get("call_ignore_list") == ["obs", "Discord"]
     finally:
         dialog.close()
+
+
+def test_settings_save_reconciles_call_controller_ignore_list_immediately(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Saving Settings immediately syncs Call Ignore List to CallController and Hover Pill."""
+    from quinoa.audio.call_controller import CallState
+    from quinoa.ui import main_window as mw
+    from quinoa.ui import settings_dialog as sd
+
+    autostart_file = tmp_path / "autostart" / AUTOSTART_DESKTOP_FILENAME
+    window, store, _db, monitor, _fake_session, _configs, clock = _build_integrated_main_window(
+        monkeypatch, tmp_path
+    )
+    monkeypatch.setattr(sd, "config", store)
+    monkeypatch.setattr(sd, "is_authenticated", lambda: False)
+
+    class _NoopWorker:
+        models_fetched = MagicMock()
+
+        def __init__(self, _api_key: str) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def isRunning(self) -> bool:
+            return False
+
+    monkeypatch.setattr(sd, "_ModelFetchWorker", _NoopWorker)
+
+    # Make MainWindow._open_settings() use our autostart_file and drive save_settings() via exec()
+    actions: list[str] = []
+
+    class _ScriptedSettingsDialog(sd.SettingsDialog):
+        def __init__(self, parent=None) -> None:
+            super().__init__(parent, autostart_path=autostart_file)
+
+        def exec(self) -> int:
+            action = actions.pop(0)
+            if action == "add_chrome":
+                self.ignore_app_input.setText("Google Chrome")
+                self.add_ignore_app_btn.click()
+            elif action == "remove_obs":
+                for idx in range(self.call_ignore_list_widget.count()):
+                    item = self.call_ignore_list_widget.item(idx)
+                    if item is not None and item.text().lower() == "obs":
+                        self.call_ignore_list_widget.setCurrentRow(idx)
+                        self.remove_ignore_app_btn.click()
+                        break
+            self.save_settings()
+            return 1
+
+    monkeypatch.setattr(mw, "SettingsDialog", _ScriptedSettingsDialog)
+
+    try:
+        # Both an active Chrome Call and an ignored OBS stream are open
+        monitor.inject_stream_started(401, application_name="Google Chrome")
+        monitor.inject_stream_started(402, application_name="obs")
+        window._poll_call_lifecycle()
+        clock.advance(3.1)
+        window._poll_call_lifecycle()
+        assert window.call_controller.state is CallState.CALL_ACTIVE
+        assert window.hover_pill.state is HoverPillState.CALL_PROMPT
+
+        # Adding Google Chrome in Settings immediately clears the active Call prompt
+        actions.append("add_chrome")
+        window._open_settings()
+        assert window.call_controller.state is CallState.IDLE
+        assert window.hover_pill.state is HoverPillState.HIDDEN
+
+        # Removing OBS in Settings immediately reconciles the observed OBS stream
+        actions.append("remove_obs")
+        window._open_settings()
+        assert window.call_controller.state is CallState.DEBOUNCING
+        clock.advance(3.1)
+        window._poll_call_lifecycle()
+        assert window.call_controller.state is CallState.CALL_ACTIVE
+        assert window.hover_pill.state is HoverPillState.CALL_PROMPT
+    finally:
+        window.request_quit()

@@ -9,6 +9,7 @@ compositors, and headless CI.
 from __future__ import annotations
 
 import ctypes
+import importlib
 import logging
 import os
 from collections.abc import Callable, Mapping
@@ -17,7 +18,7 @@ from enum import Enum
 from typing import Any, Protocol, cast
 
 from PyQt6 import sip
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QLibraryInfo, QMargins, QObject, Qt
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QWidget
 
@@ -41,6 +42,7 @@ _SYMBOL_SET_KEYBOARD_INTERACTIVITY = (
     "_ZN12LayerShellQt6Window24setKeyboardInteractivityENS0_21KeyboardInteractivityE"
 )
 _SYMBOL_SET_MARGINS = "_ZN12LayerShellQt6Window10setMarginsERK8QMargins"
+_SYMBOL_SET_SCOPE = "_ZN12LayerShellQt6Window8setScopeERK7QString"
 
 
 class _QMarginsStruct(ctypes.Structure):
@@ -129,12 +131,25 @@ def _anchor_mask(anchor: SurfaceAnchor) -> int:
     return _ANCHOR_BOTTOM | _ANCHOR_LEFT
 
 
-class LayerShellQtBackend:
-    """KDE Plasma Wayland ``zwlr_layer_shell_v1`` backend via ``libLayerShellQtInterface.so.6``.
+def _is_bundled_pyqt_qt(qt_lib_dir: str) -> bool:
+    """Return True if Qt6 libraries come from a bundled PyQt6 wheel rather than system Qt6."""
+    normalized = qt_lib_dir.replace("\\", "/").lower()
+    return (
+        "/pyqt6/qt6" in normalized
+        or "site-packages/pyqt6" in normalized
+        or "dist-packages/pyqt6" in normalized
+    )
 
-    Only activates when Qt is running on Wayland with ``QT_WAYLAND_SHELL_INTEGRATION=layer-shell``
-    and the required LayerShellQt symbols are present. Any load or invocation error returns False
-    so the adapter cleanly degrades to the floating tool-window fallback.
+
+class LayerShellQtBackend:
+    """KDE Plasma Wayland ``zwlr_layer_shell_v1`` backend via per-window LayerShellQt probing.
+
+    Activates on Wayland without requiring global ``QT_WAYLAND_SHELL_INTEGRATION=layer-shell``
+    (which would affect every top-level Qt window). Prefers installed ``LayerShellQt`` Python
+    bindings when present, and otherwise uses guarded ``ctypes`` access to
+    ``libLayerShellQtInterface.so.6`` only when PyQt6 shares the system Qt6 ABI.
+    Any load, ABI, or invocation failure returns False so the adapter degrades cleanly to the
+    floating tool-window fallback.
     """
 
     def __init__(
@@ -143,22 +158,74 @@ class LayerShellQtBackend:
         platform_name: str | None = None,
         env: Mapping[str, str] | None = None,
         library_name: str = "libLayerShellQtInterface.so.6",
+        python_bindings: Any | None = None,
+        probe_python_bindings: bool = True,
+        qt_lib_dir: str | None = None,
+        library_loader: Callable[[str], Any] | None = None,
+        scope_setter: Callable[[Any, str], None] | None = None,
     ) -> None:
         self._platform_name = platform_name
         self._env = env if env is not None else os.environ
         self._library_name = library_name
-        self._lib: ctypes.CDLL | None = None
+        self._python_bindings: Any | None = python_bindings
+        self._python_bindings_probed = python_bindings is not None or not probe_python_bindings
+        self._qt_lib_dir = qt_lib_dir
+        self._library_loader: Callable[[str], Any] = (
+            library_loader if library_loader is not None else ctypes.CDLL
+        )
+        self._scope_setter = scope_setter
+        self._lib: Any | None = None
 
     def _effective_platform_name(self) -> str:
         if self._platform_name is not None:
             return self._platform_name.lower()
         return QGuiApplication.platformName().lower()
 
-    def _load_library(self) -> ctypes.CDLL | None:
+    def _effective_qt_lib_dir(self) -> str:
+        if self._qt_lib_dir is not None:
+            return self._qt_lib_dir
+        return QLibraryInfo.path(QLibraryInfo.LibraryPath.LibrariesPath)
+
+    def _load_python_bindings(self) -> Any | None:
+        if self._python_bindings is not None:
+            return self._python_bindings
+        if self._python_bindings_probed:
+            return None
+        self._python_bindings_probed = True
+        try:
+            mod = importlib.import_module("LayerShellQt")
+            window_cls = getattr(mod, "Window", None)
+            if window_cls is not None and callable(getattr(window_cls, "get", None)):
+                self._python_bindings = mod
+                return mod
+        except Exception as exc:  # noqa: BLE001 — optional runtime bindings
+            logger.debug("LayerShellQt Python bindings unavailable: %s", exc)
+        return None
+
+    def _is_qt_abi_compatible(self) -> bool:
+        """Ensure ctypes LayerShellQt matches the active PyQt6 Qt6 runtime."""
+        qt_lib_dir = self._effective_qt_lib_dir()
+        if not qt_lib_dir:
+            return False
+        if _is_bundled_pyqt_qt(qt_lib_dir):
+            colocated = os.path.join(qt_lib_dir, self._library_name)
+            if not os.path.exists(colocated):
+                logger.debug(
+                    "Skipping ctypes %s because PyQt6 uses bundled Qt6 (%s); "
+                    "falling back to floating tool window",
+                    self._library_name,
+                    qt_lib_dir,
+                )
+                return False
+        return True
+
+    def _load_library(self) -> Any | None:
         if self._lib is not None:
             return self._lib
+        if not self._is_qt_abi_compatible():
+            return None
         try:
-            lib = ctypes.CDLL(self._library_name)
+            lib = self._library_loader(self._library_name)
             for symbol in (
                 _SYMBOL_WINDOW_GET,
                 _SYMBOL_SET_LAYER,
@@ -177,21 +244,62 @@ class LayerShellQtBackend:
     def is_available(self) -> bool:
         if not self._effective_platform_name().startswith("wayland"):
             return False
-        shell_integration = self._env.get("QT_WAYLAND_SHELL_INTEGRATION", "").strip().lower()
-        if shell_integration != "layer-shell":
-            return False
+        if self._load_python_bindings() is not None:
+            return True
         return self._load_library() is not None
 
-    def apply_surface(self, widget: QWidget, config: SurfaceConfig) -> bool:
-        lib = self._load_library()
-        if lib is None:
+    def _apply_via_python_bindings(
+        self, bindings: Any, window_handle: Any, config: SurfaceConfig
+    ) -> bool:
+        layer_window = bindings.Window.get(window_handle)
+        if layer_window is None:
             return False
 
+        layer_window.setLayer(_LAYER_OVERLAY)
+        layer_window.setAnchors(_anchor_mask(config.anchor))
+        layer_window.setExclusiveZone(0)
+        layer_window.setKeyboardInteractivity(_KEYBOARD_INTERACTIVITY_NONE)
+        layer_window.setMargins(
+            QMargins(
+                config.margin_left,
+                config.margin_top,
+                config.margin_right,
+                config.margin_bottom,
+            )
+        )
+        if config.namespace and hasattr(layer_window, "setScope"):
+            layer_window.setScope(config.namespace)
+        return True
+
+    def _apply_scope_ctypes(self, lib: Any, layer_window: Any, namespace: str) -> None:
+        if not namespace:
+            return
+        if self._scope_setter is not None:
+            self._scope_setter(layer_window, namespace)
+            return
+        if isinstance(lib, ctypes.CDLL):
+            # LayerShellQt::Window is a QObject with Q_PROPERTY(QString scope WRITE setScope).
+            wrap_instance = cast(Callable[[int, type[QObject]], QObject | None], sip.wrapinstance)
+            qobj = wrap_instance(int(layer_window), QObject)
+            if qobj is not None:
+                qobj.setProperty("scope", namespace)
+        elif hasattr(lib, _SYMBOL_SET_SCOPE):
+            getattr(lib, _SYMBOL_SET_SCOPE)(layer_window, namespace)
+
+    def apply_surface(self, widget: QWidget, config: SurfaceConfig) -> bool:
         try:
             # Ensure the native QWindow exists before attaching LayerShellQt properties.
             widget.winId()
             window_handle = widget.windowHandle()
             if window_handle is None:
+                return False
+
+            bindings = self._load_python_bindings()
+            if bindings is not None:
+                return self._apply_via_python_bindings(bindings, window_handle, config)
+
+            lib = self._load_library()
+            if lib is None:
                 return False
 
             unwrap_instance = cast(Callable[[Any], int], sip.unwrapinstance)
@@ -234,6 +342,8 @@ class LayerShellQtBackend:
             set_margins.argtypes = [ctypes.c_void_p, ctypes.POINTER(_QMarginsStruct)]
             set_margins.restype = None
             set_margins(layer_window, ctypes.byref(margins))
+
+            self._apply_scope_ctypes(lib, layer_window, config.namespace)
             return True
         except Exception as exc:  # noqa: BLE001 — native boundary must always fall back safely
             logger.warning("Failed to configure Wayland layer-shell surface: %s", exc)
