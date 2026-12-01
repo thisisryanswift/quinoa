@@ -1,6 +1,6 @@
 ---
 id: qui-wge4
-status: in_progress
+status: closed
 deps: [qui-ye15]
 links: []
 created: 2026-12-01T17:39:16Z
@@ -21,3 +21,9 @@ Address Opus/Astra review findings in quinoa/ui/, main.py, autostart.py:
 7. Defer on_auto_stop callback via QTimer.singleShot(0, ...) to avoid re-entrant CallController mutation.
 8. Prefer stable launcher/binary over transient venv sys.executable in autostart.py.
 
+
+## Notes
+
+**2026-12-01T18:07:37Z**
+
+Verified b542032: Standards & Spec pass. Per-window Wayland LayerShellQt probing + Qt6 ABI guard + setScope, HoverPill warning/elapsed preservation + ERROR state, stop/quick-start failure propagation, Settings Call Ignore List immediate sync, --minimized Plasma login tray race retry, manual A2DP warning check, deferred on_auto_stop, and stable autostart Exec resolution verified. ./scripts/check.sh --mock passed (238 pytest, 44 cargo mock tests, ruff/mypy clean; real-audio skipped on host without libpipewire-0.3-dev).
