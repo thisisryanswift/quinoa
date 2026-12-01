@@ -72,7 +72,7 @@ class CallState(Enum):
 
 
 @dataclass(frozen=True)
-class ActiveStream:
+class CallStream:
     """An external PipeWire input stream contributing to a Call."""
 
     stream_id: int
@@ -87,6 +87,10 @@ class ActiveStream:
             if candidate and candidate.strip():
                 return candidate.strip()
         return f"Stream {self.stream_id}"
+
+
+# Backwards-compatibility alias for UI/tests migrating to GLOSSARY.md terminology.
+ActiveStream = CallStream
 
 
 @dataclass(frozen=True)
@@ -127,12 +131,15 @@ def resolve_meeting_link(
     - Currently in progress (``start_time <= now <= end_time``), or
     - Starting within ``±window_minutes`` of ``now`` (default ±10 minutes).
 
-    Ranking prefers in-progress Meetings over imminent ones, unlinked Meetings
-    over already-linked ones, and closer start times. Falls back to an
-    impromptu Recording when no Meeting matches.
+    Ranking prefers unlinked Meetings over already-linked ones, then solidly
+    in-progress or imminent-starting-soon (within 5 minutes) Meetings ordered
+    by proximity to ``start_time``, then further-out imminent Meetings, then
+    in-progress Meetings near their end, and finally recently ended Meetings.
+    Falls back to an impromptu Recording when no Meeting matches.
     """
     now_utc = parse_timestamp(now) if now is not None else utc_now()
     window = timedelta(minutes=window_minutes)
+    imminent_priority_window = timedelta(minutes=min(5, window_minutes))
     candidates: list[tuple[tuple[int, int, float], Mapping[str, Any]]] = []
 
     for meeting in meetings:
@@ -149,17 +156,20 @@ def resolve_meeting_link(
         if not (in_progress or within_window):
             continue
 
-        if in_progress:
-            tier = 0
+        if in_progress and end_dt is not None:
+            remaining = end_dt - now_utc
+            elapsed = now_utc - start_dt
+            ending_soon = remaining <= imminent_priority_window and elapsed > remaining
+            tier = 2 if ending_soon else 0
         elif start_dt >= now_utc:
-            tier = 1
+            tier = 0 if (start_dt - now_utc) <= imminent_priority_window else 1
         else:
             # Recently started within -window_minutes (either no end_time or just ended)
-            tier = 2
+            tier = 3
 
         linked_rank = 1 if _has_linked_recording(meeting) else 0
         distance_seconds = abs((start_dt - now_utc).total_seconds())
-        candidates.append(((tier, linked_rank, distance_seconds), meeting))
+        candidates.append(((linked_rank, tier, distance_seconds), meeting))
 
     if not candidates:
         return MeetingLink(event_id=None, title=None, is_impromptu=True, meeting=None)
@@ -178,7 +188,7 @@ def resolve_meeting_link(
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class CallStatus:
     """Immutable snapshot of the Call lifecycle controller state."""
 
@@ -186,9 +196,39 @@ class CallStatus:
     call_active: bool
     should_prompt: bool
     prompt_dismissed: bool
-    active_streams: tuple[ActiveStream, ...]
+    call_streams: tuple[CallStream, ...]
     primary_app_name: str | None
     auto_stop_remaining_seconds: float | None = None
+
+    def __init__(
+        self,
+        state: CallState,
+        call_active: bool,
+        should_prompt: bool,
+        prompt_dismissed: bool,
+        call_streams: tuple[CallStream, ...] | None = None,
+        primary_app_name: str | None = None,
+        auto_stop_remaining_seconds: float | None = None,
+        *,
+        active_streams: tuple[CallStream, ...] | None = None,
+    ) -> None:
+        resolved_streams = (
+            call_streams
+            if call_streams is not None
+            else (active_streams if active_streams is not None else ())
+        )
+        object.__setattr__(self, "state", state)
+        object.__setattr__(self, "call_active", call_active)
+        object.__setattr__(self, "should_prompt", should_prompt)
+        object.__setattr__(self, "prompt_dismissed", prompt_dismissed)
+        object.__setattr__(self, "call_streams", resolved_streams)
+        object.__setattr__(self, "primary_app_name", primary_app_name)
+        object.__setattr__(self, "auto_stop_remaining_seconds", auto_stop_remaining_seconds)
+
+    @property
+    def active_streams(self) -> tuple[CallStream, ...]:
+        """Backwards-compatible alias for ``call_streams``."""
+        return self.call_streams
 
 
 class CallController:
@@ -218,12 +258,14 @@ class CallController:
         self._on_call_detected_changed = on_call_detected_changed
 
         self._state: CallState = CallState.IDLE
-        self._active_streams: dict[int, ActiveStream] = {}
+        self._observed_streams: dict[int, CallStream] = {}
+        self._call_streams: dict[int, CallStream] = {}
         self._debounce_started_at: float | None = None
         self._auto_stop_started_at: float | None = None
         self._auto_stop_triggered: bool = False
         self._prompt_dismissed: bool = False
         self._is_recording: bool = False
+        self._call_was_active_during_recording: bool = False
         self._last_call_detected: bool = False
 
     @property
@@ -251,9 +293,9 @@ class CallController:
                 entries.append(cleaned)
         return tuple(entries)
 
-    def is_stream_ignored(self, stream: ActiveStream | StreamEventLike) -> bool:
+    def is_stream_ignored(self, stream: CallStream | StreamEventLike) -> bool:
         """Return True if the stream matches an entry on the Call Ignore List."""
-        ignored = {entry.lower() for entry in self.ignored_apps}
+        ignored = {entry.strip().lower() for entry in self.ignored_apps if entry.strip()}
         if not ignored:
             return False
         for candidate in (stream.application_name, stream.node_name, stream.media_name):
@@ -261,8 +303,38 @@ class CallController:
                 return True
         return False
 
+    def set_ignore_list(self, app_names: Iterable[str]) -> CallStatus:
+        """Replace the persisted Call Ignore List and immediately reconcile observed streams."""
+        entries: list[str] = []
+        seen: set[str] = set()
+        for item in app_names:
+            cleaned = item.strip()
+            normalized = cleaned.lower()
+            if cleaned and normalized not in seen:
+                seen.add(normalized)
+                entries.append(cleaned)
+        self._config.set(CALL_IGNORE_LIST_CONFIG_KEY, entries)
+        logger.info("Updated Call Ignore List (%d entries)", len(entries))
+        return self.reconcile_ignore_list()
+
+    def reconcile_ignore_list(self) -> CallStatus:
+        """Re-evaluate all currently observed streams against the Call Ignore List."""
+        to_remove = [
+            stream_id
+            for stream_id, stream in self._call_streams.items()
+            if self.is_stream_ignored(stream)
+        ]
+        for stream_id in to_remove:
+            self._remove_eligible_stream(stream_id)
+
+        for stream_id, stream in self._observed_streams.items():
+            if stream_id not in self._call_streams and not self.is_stream_ignored(stream):
+                self._add_eligible_stream(stream)
+
+        return self.tick()
+
     def add_ignored_app(self, app_name: str) -> CallStatus:
-        """Persist an application name to the Call Ignore List and drop matching active streams."""
+        """Persist an application name to the Call Ignore List and re-evaluate observed streams."""
         cleaned = app_name.strip()
         if not cleaned:
             return self.snapshot()
@@ -273,28 +345,24 @@ class CallController:
             self._config.set(CALL_IGNORE_LIST_CONFIG_KEY, current)
             logger.info("Added '%s' to Call Ignore List", cleaned)
 
-        to_remove = [
-            stream_id
-            for stream_id, stream in self._active_streams.items()
-            if self.is_stream_ignored(stream)
-        ]
-        for stream_id in to_remove:
-            self._on_stream_ended(stream_id)
-        return self.tick()
+        return self.reconcile_ignore_list()
 
-    def remove_ignored_app(self, app_name: str) -> None:
-        """Remove an application name from the persisted Call Ignore List."""
+    def remove_ignored_app(self, app_name: str) -> CallStatus:
+        """Remove an application name from the persisted Call Ignore List and re-evaluate streams."""
         target = app_name.strip().lower()
         if not target:
-            return
+            return self.snapshot()
         updated = [entry for entry in self.ignored_apps if entry.lower() != target]
         self._config.set(CALL_IGNORE_LIST_CONFIG_KEY, updated)
         logger.info("Removed '%s' from Call Ignore List", app_name.strip())
+        return self.reconcile_ignore_list()
 
     def is_call_detected(self) -> bool:
         """Return True when a debounced Call is currently active."""
         return self._state is CallState.CALL_ACTIVE or (
-            self._state is CallState.RECORDING and bool(self._active_streams)
+            self._state is CallState.RECORDING
+            and self._call_was_active_during_recording
+            and bool(self._call_streams)
         )
 
     def _auto_stop_remaining(self) -> float | None:
@@ -312,7 +380,7 @@ class CallController:
 
     def snapshot(self) -> CallStatus:
         """Return an immutable snapshot of the current Call lifecycle state."""
-        streams = tuple(self._active_streams.values())
+        streams = tuple(self._call_streams.values())
         primary_app = streams[0].display_name if streams else None
         call_active = self.is_call_detected()
         should_prompt = self._state is CallState.CALL_ACTIVE and not self._prompt_dismissed
@@ -321,7 +389,7 @@ class CallController:
             call_active=call_active,
             should_prompt=should_prompt,
             prompt_dismissed=self._prompt_dismissed,
-            active_streams=streams,
+            call_streams=streams,
             primary_app_name=primary_app,
             auto_stop_remaining_seconds=self._auto_stop_remaining(),
         )
@@ -330,18 +398,32 @@ class CallController:
         """Update whether a Quinoa Recording is currently in progress."""
         self._is_recording = is_recording
         if is_recording:
-            self._debounce_started_at = None
+            was_call_active = self._state is CallState.CALL_ACTIVE
+            self._call_was_active_during_recording = was_call_active
+            if was_call_active:
+                self._debounce_started_at = None
+            elif self._call_streams and self._debounce_started_at is None:
+                self._debounce_started_at = self._monotonic()
+            elif not self._call_streams:
+                self._debounce_started_at = None
             self._auto_stop_started_at = None
             self._auto_stop_triggered = False
             self._state = CallState.RECORDING
         else:
+            had_debounced_call = self._call_was_active_during_recording
+            self._call_was_active_during_recording = False
             self._auto_stop_started_at = None
             self._auto_stop_triggered = False
-            if self._active_streams:
-                # Recording stopped while a Call is still active; do not re-nag for this Call.
-                self._state = CallState.CALL_ACTIVE
-                self._prompt_dismissed = True
+            if self._call_streams:
+                if had_debounced_call or self._debounce_started_at is None:
+                    # Recording stopped while a Call is still active; do not re-nag for this Call.
+                    self._state = CallState.CALL_ACTIVE
+                    self._prompt_dismissed = True
+                else:
+                    # Stream was still debouncing when Recording stopped; finish debounce normally.
+                    self._state = CallState.DEBOUNCING
             else:
+                self._debounce_started_at = None
                 self._state = CallState.IDLE
                 self._prompt_dismissed = False
         self._notify_call_detected_if_changed()
@@ -399,7 +481,7 @@ class CallController:
         """Advance time-dependent transitions (debounce and Auto-Stop Countdown)."""
         now = self._monotonic()
         if self._state is CallState.DEBOUNCING:
-            if not self._active_streams:
+            if not self._call_streams:
                 self._state = CallState.IDLE
                 self._debounce_started_at = None
             elif (
@@ -409,10 +491,24 @@ class CallController:
                 self._state = CallState.CALL_ACTIVE
                 self._debounce_started_at = None
                 logger.info(
-                    "Call detected (app=%s, active_streams=%d)",
+                    "Call detected (app=%s, call_streams=%d)",
                     self.snapshot().primary_app_name,
-                    len(self._active_streams),
+                    len(self._call_streams),
                 )
+        elif (
+            self._state is CallState.RECORDING
+            and not self._call_was_active_during_recording
+            and self._call_streams
+            and self._debounce_started_at is not None
+            and (now - self._debounce_started_at) >= self._debounce_seconds
+        ):
+            self._call_was_active_during_recording = True
+            self._debounce_started_at = None
+            logger.info(
+                "Call detected during Recording (app=%s, call_streams=%d)",
+                self.snapshot().primary_app_name,
+                len(self._call_streams),
+            )
         elif (
             self._state is CallState.AUTO_STOP_COUNTDOWN
             and not self._auto_stop_triggered
@@ -428,27 +524,35 @@ class CallController:
         return self.snapshot()
 
     def _on_stream_started(self, event: StreamEventLike) -> None:
-        if self.is_stream_ignored(event):
-            logger.debug(
-                "Ignoring mic stream %d (%s) via Call Ignore List",
-                event.stream_id,
-                event.application_name or event.node_name,
-            )
-            return
-
-        stream = ActiveStream(
+        stream = CallStream(
             stream_id=event.stream_id,
             application_name=event.application_name,
             node_name=event.node_name,
             media_name=event.media_name,
         )
-        was_empty = not self._active_streams
-        self._active_streams[event.stream_id] = stream
+        self._observed_streams[event.stream_id] = stream
+
+        if self.is_stream_ignored(stream):
+            logger.debug(
+                "Ignoring mic stream %d (%s) via Call Ignore List",
+                event.stream_id,
+                event.application_name or event.node_name,
+            )
+            if event.stream_id in self._call_streams:
+                self._remove_eligible_stream(event.stream_id)
+            return
+
+        self._add_eligible_stream(stream)
+
+    def _add_eligible_stream(self, stream: CallStream) -> None:
+        was_empty = not self._call_streams
+        self._call_streams[stream.stream_id] = stream
 
         if self._state is CallState.AUTO_STOP_COUNTDOWN:
             # Non-ignored external mic stream re-opened during countdown: cancel auto-stop.
             self._auto_stop_started_at = None
             self._auto_stop_triggered = False
+            self._call_was_active_during_recording = True
             self._state = CallState.RECORDING
             logger.info(
                 "Call reconnected (%s); cancelled Auto-Stop Countdown",
@@ -457,15 +561,29 @@ class CallController:
         elif self._state is CallState.IDLE and was_empty:
             self._state = CallState.DEBOUNCING
             self._debounce_started_at = self._monotonic()
+        elif (
+            self._state is CallState.RECORDING
+            and not self._call_was_active_during_recording
+            and was_empty
+        ):
+            self._debounce_started_at = self._monotonic()
 
     def _on_stream_ended(self, stream_id: int) -> None:
-        if stream_id not in self._active_streams:
-            return
-        del self._active_streams[stream_id]
+        self._observed_streams.pop(stream_id, None)
+        self._remove_eligible_stream(stream_id)
 
-        if not self._active_streams:
+    def _remove_eligible_stream(self, stream_id: int) -> None:
+        if stream_id not in self._call_streams:
+            return
+        del self._call_streams[stream_id]
+
+        if not self._call_streams:
             self._debounce_started_at = None
-            if self._is_recording and self._state is CallState.RECORDING:
+            if (
+                self._is_recording
+                and self._state is CallState.RECORDING
+                and self._call_was_active_during_recording
+            ):
                 self._state = CallState.AUTO_STOP_COUNTDOWN
                 self._auto_stop_started_at = self._monotonic()
                 self._auto_stop_triggered = False

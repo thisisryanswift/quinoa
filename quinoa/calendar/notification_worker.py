@@ -47,7 +47,9 @@ class NotificationWorker(QThread):
         self._running = False
         self._is_recording = False
         self._call_detected = False
-        self._call_detected_provider = call_detected_provider
+        # Deprecated/ignored on worker thread; call state is pushed thread-safely
+        # via set_call_detected() under self._mutex.
+        _ = call_detected_provider
         self._mutex = QMutex()
         self._wake_condition = QWaitCondition()
 
@@ -193,16 +195,6 @@ class NotificationWorker(QThread):
         if recording_id is not None:
             return
 
-        # Currently recording or Call already detected — suppress redundant reminder
-        self._mutex.lock()
-        is_recording = self._is_recording
-        call_detected = self._call_detected
-        self._mutex.unlock()
-        if not call_detected and self._call_detected_provider is not None:
-            call_detected = bool(self._call_detected_provider())
-        if is_recording or call_detected:
-            return
-
         # Check if meeting started + grace period has elapsed
         reminder_threshold = start_time + timedelta(minutes=grace_minutes)
         if now < reminder_threshold:
@@ -211,6 +203,23 @@ class NotificationWorker(QThread):
         # Don't remind for meetings that ended (or ended a while ago)
         # Give a 30-minute window after start for the reminder to be useful
         if now > start_time + timedelta(minutes=30):
+            return
+
+        # Currently recording or Call already detected — suppress redundant reminder
+        # and mark this meeting's reminder as handled so it does not re-fire mid-meeting
+        # if the Call or Recording ends before the 30-minute window expires.
+        self._mutex.lock()
+        is_recording = self._is_recording
+        call_detected = self._call_detected
+        self._mutex.unlock()
+        if is_recording or call_detected:
+            self._notified_reminder.add(event_key)
+            logger.debug(
+                "Recording reminder suppressed for meeting '%s' (recording=%s, call_detected=%s)",
+                title,
+                is_recording,
+                call_detected,
+            )
             return
 
         self.recording_reminder.emit(event_key, title)
