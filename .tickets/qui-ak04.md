@@ -1,6 +1,6 @@
 ---
 id: qui-ak04
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-01T16:00:39Z
@@ -23,3 +23,9 @@ Extend quinoa_audio's PipeWire device monitor to reliably detect external apps o
 - Python tests against the mock build can simulate external mic stream start/stop events.
 - cargo fmt, cargo check (mock + real-audio when available), and cargo test pass.
 
+
+## Notes
+
+**2026-12-01T16:38:39Z**
+
+Verified fa800b3: two-axis review passed (Standards + Spec); ./scripts/check.sh --mock green on main (ruff/mypy/maturin mock build, 168 pytest passed including 5 in test_call_detection_monitor.py, cargo fmt/check/test 17 passed including 5 monitor tests; real-audio PipeWire checks skipped on no-libpipewire host).
