@@ -1,6 +1,6 @@
 ---
 id: qui-keb0
-status: in_progress
+status: closed
 deps: [qui-f6ep]
 links: []
 created: 2026-12-01T16:00:39Z
@@ -25,3 +25,9 @@ Implement the compact, non-focus-stealing Hover Pill UI and its KDE Plasma Wayla
 - Headless PyQt6 tests verify all Hover Pill state transitions, timer/countdown/amber-indicator rendering, button signals, and fallback surface behavior without requiring a live Wayland compositor.
 - Ruff, Mypy, and pytest pass.
 
+
+## Notes
+
+**2026-12-01T17:05:39Z**
+
+Verified e82ba8d: two-axis review passed (Standards + Spec); ./scripts/check.sh --mock green on main (ruff/mypy 72 files, maturin mock build, 201 pytest passed including 13 in test_hover_pill.py, cargo fmt/check/test 28 passed; real-audio PipeWire checks skipped on no-libpipewire host).
