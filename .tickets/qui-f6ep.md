@@ -1,6 +1,6 @@
 ---
 id: qui-f6ep
-status: in_progress
+status: closed
 deps: [qui-ak04]
 links: []
 created: 2026-12-01T16:00:39Z
@@ -24,3 +24,9 @@ Build the Python Call lifecycle state machine on top of quinoa_audio's stream ev
 - Unit tests cover 3s debounce, Call Ignore List filtering, dismiss-for-this-Call, Meeting auto-linking vs impromptu fallback, 15s Auto-Stop Countdown + reconnect cancellation, and D-Bus notification deduplication.
 - Ruff, Mypy, and pytest pass.
 
+
+## Notes
+
+**2026-12-01T16:53:34Z**
+
+Verified d4a411e: two-axis review passed (Standards + Spec); ./scripts/check.sh --mock green on main (ruff/mypy 69 files, maturin mock build, 188 pytest passed including 15 in test_call_controller.py, cargo fmt/check/test 28 passed; real-audio PipeWire checks skipped on no-libpipewire host).
