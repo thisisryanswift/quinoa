@@ -1,6 +1,6 @@
 ---
 id: qui-85n2
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-01T17:39:16Z
@@ -19,3 +19,9 @@ Address Opus/Astra review findings in quinoa_audio/src/capture/:
 5. Revert follow_system_default flag in RecordingSession.switch_mic if MicSwitchFailed occurs.
 6. Extract shared testable recovery/transition seam and add Rust + Python tests for callback ordering, short gaps, backpressure, and dual-track alignment.
 
+
+## Notes
+
+**2026-12-01T17:55:25Z**
+
+Verified 27a3209: Standards & Spec pass. Shared recovery seam (recovery.rs), explicit PipeWire self-ID props + Manual node.dont-reconnect policy, silence_gate ordering & backpressure retention, daemon reconnect silence padding, dropped-buffer loss accounting, and switch_mic follow_system_default revert verified. ./scripts/check.sh --mock passed (226 pytest, 44 cargo mock tests, ruff/mypy clean; real-audio skipped on host without libpipewire-0.3-dev).
