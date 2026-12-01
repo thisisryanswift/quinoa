@@ -120,6 +120,7 @@ pub struct StreamCounters {
     dropped: AtomicUsize,
     dropped_frames: AtomicUsize,
     switch_gaps: AtomicUsize,
+    frames_written: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,6 +131,7 @@ pub struct StreamCountersSnapshot {
     pub dropped: usize,
     pub dropped_frames: usize,
     pub switch_gaps: usize,
+    pub frames_written: usize,
 }
 
 impl StreamCountersSnapshot {
@@ -153,6 +155,7 @@ impl StreamCounters {
             dropped: AtomicUsize::new(0),
             dropped_frames: AtomicUsize::new(0),
             switch_gaps: AtomicUsize::new(0),
+            frames_written: AtomicUsize::new(0),
         }
     }
 
@@ -179,6 +182,12 @@ impl StreamCounters {
         self.switch_gaps.fetch_add(n, Ordering::Release);
     }
 
+    pub fn record_written_frames(&self, frames: usize) {
+        if frames > 0 {
+            self.frames_written.fetch_add(frames, Ordering::Release);
+        }
+    }
+
     pub fn take_delta(&self) -> StreamCountersSnapshot {
         StreamCountersSnapshot {
             corrupted: self.corrupted.swap(0, Ordering::Acquire),
@@ -187,6 +196,7 @@ impl StreamCounters {
             dropped: self.dropped.swap(0, Ordering::Acquire),
             dropped_frames: self.dropped_frames.swap(0, Ordering::Acquire),
             switch_gaps: self.switch_gaps.swap(0, Ordering::Acquire),
+            frames_written: self.frames_written.swap(0, Ordering::Acquire),
         }
     }
 }

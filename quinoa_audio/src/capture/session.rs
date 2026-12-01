@@ -1596,7 +1596,10 @@ fn create_stream(
             if !user_data.is_paused.load(Ordering::Acquire) {
                 if let Some(ref tx) = user_data.encoder_tx {
                     match tx.try_send(EncoderMessage::Write(local_buffer)) {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            counters.record_written_frames(n_frames);
+                            return;
+                        }
                         Err(TrySendError::Full(EncoderMessage::Write(buf)))
                         | Err(TrySendError::Disconnected(EncoderMessage::Write(buf))) => {
                             let _ = user_data.buffer_pool.push(buf);
@@ -2031,6 +2034,10 @@ fn connect_and_run(
 
     let last_mic_retry = Arc::new(Mutex::new(Instant::now()));
     let last_sys_retry = Arc::new(Mutex::new(Instant::now()));
+    let last_mic_frame_at = Arc::new(Mutex::new(Instant::now()));
+    let last_sys_frame_at = Arc::new(Mutex::new(Instant::now()));
+    const STREAM_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
+    const STREAM_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 
     let timer = mainloop.loop_().add_timer(move |_| {
         let now = Instant::now();
@@ -2274,7 +2281,8 @@ fn connect_and_run(
             &follow_clone,
         );
 
-        // Dropout detection, loss-accounting silence padding, and automatic re-attach (ADR 0002).
+        // Dropout detection, silent-stall watchdog, loss-accounting silence padding,
+        // and automatic re-attach (ADR 0002).
         if !pending_start_clone.load(Ordering::Acquire) {
             let mic_loss = levels_clone2.mic.take_delta();
             let sys_loss = levels_clone2.sys.take_delta();
@@ -2283,19 +2291,48 @@ fn connect_and_run(
             let mic_retry_target: Option<Option<String>> = {
                 let state = mic_state_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let mut recovery = mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
-                let stream_state = state
+                let (stream_state, format_error, negotiated_zero) = state
                     .stream
                     .as_ref()
-                    .map(|s| s.stream_state.load(Ordering::Acquire))
-                    .unwrap_or(STREAM_STATE_ERROR);
+                    .map(|s| {
+                        (
+                            s.stream_state.load(Ordering::Acquire),
+                            s.format_error.load(Ordering::Acquire),
+                            s.negotiated.load(Ordering::Acquire) == 0,
+                        )
+                    })
+                    .unwrap_or((STREAM_STATE_ERROR, false, true));
                 let dev_id = state.routing.target_object().map(str::to_string);
 
-                if stream_state == STREAM_STATE_DISCONNECTED || stream_state == STREAM_STATE_ERROR {
-                    if recovery.on_stream_disconnected(now) {
+                let mut last_frame = last_mic_frame_at.lock().unwrap_or_else(|e| e.into_inner());
+                if mic_loss.frames_written > 0 || paused {
+                    *last_frame = now;
+                }
+                let frame_stall =
+                    !paused && now.saturating_duration_since(*last_frame) >= STREAM_STALL_TIMEOUT;
+                let stalled = !paused && (format_error || negotiated_zero || frame_stall);
+
+                if stream_state == STREAM_STATE_DISCONNECTED
+                    || stream_state == STREAM_STATE_ERROR
+                    || stalled
+                {
+                    let disconnect_at = if frame_stall { *last_frame } else { now };
+                    if recovery.on_stream_disconnected(disconnect_at) {
+                        let reason = if stalled {
+                            format!(
+                                "microphone stream stalled (state={}, format_error={}, negotiated_zero={}, stall_ms={})",
+                                stream_state,
+                                format_error,
+                                negotiated_zero,
+                                now.saturating_duration_since(*last_frame).as_millis()
+                            )
+                        } else {
+                            "microphone stream disconnected".to_string()
+                        };
                         let _ = event_tx_clone.send(InternalAudioEvent::TrackDisconnected {
                             track: TrackKind::Mic,
                             device_id: dev_id.clone(),
-                            reason: Some("microphone stream disconnected".to_string()),
+                            reason: Some(reason),
                         });
                     }
                 } else if stream_state == STREAM_STATE_STREAMING && !recovery.is_connected() {
@@ -2322,13 +2359,14 @@ fn connect_and_run(
                     mic_handle_clone.failed.store(true, Ordering::Release);
                 }
 
-                // Decide whether to attempt re-attach, then release both mutex
+                // Decide whether to attempt re-attach, then release all mutex
                 // guards BEFORE calling create_mic_stream (which locks recovery
                 // and may synchronously invoke state_changed).
-                if stream_state == STREAM_STATE_ERROR {
+                if stream_state == STREAM_STATE_ERROR || stalled {
                     let mut last_retry = last_mic_retry.lock().unwrap_or_else(|e| e.into_inner());
-                    if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500) {
+                    if now.saturating_duration_since(*last_retry) >= STREAM_RETRY_INTERVAL {
                         *last_retry = now;
+                        *last_frame = now;
                         Some(dev_id)
                     } else {
                         None
@@ -2361,19 +2399,47 @@ fn connect_and_run(
                 let should_retry_sys = {
                     let sys = sys_stream_clone.lock().unwrap_or_else(|e| e.into_inner());
                     let mut recovery = sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
-                    let stream_state = sys
+                    let (stream_state, format_error, negotiated_zero) = sys
                         .as_ref()
-                        .map(|s| s.stream_state.load(Ordering::Acquire))
-                        .unwrap_or(STREAM_STATE_ERROR);
+                        .map(|s| {
+                            (
+                                s.stream_state.load(Ordering::Acquire),
+                                s.format_error.load(Ordering::Acquire),
+                                s.negotiated.load(Ordering::Acquire) == 0,
+                            )
+                        })
+                        .unwrap_or((STREAM_STATE_ERROR, false, true));
+
+                    let mut last_frame =
+                        last_sys_frame_at.lock().unwrap_or_else(|e| e.into_inner());
+                    if sys_loss.frames_written > 0 || paused {
+                        *last_frame = now;
+                    }
+                    let frame_stall = !paused
+                        && now.saturating_duration_since(*last_frame) >= STREAM_STALL_TIMEOUT;
+                    let stalled = !paused && (format_error || negotiated_zero || frame_stall);
 
                     if stream_state == STREAM_STATE_DISCONNECTED
                         || stream_state == STREAM_STATE_ERROR
+                        || stalled
                     {
-                        if recovery.on_stream_disconnected(now) {
+                        let disconnect_at = if frame_stall { *last_frame } else { now };
+                        if recovery.on_stream_disconnected(disconnect_at) {
+                            let reason = if stalled {
+                                format!(
+                                    "system audio stream stalled (state={}, format_error={}, negotiated_zero={}, stall_ms={})",
+                                    stream_state,
+                                    format_error,
+                                    negotiated_zero,
+                                    now.saturating_duration_since(*last_frame).as_millis()
+                                )
+                            } else {
+                                "system audio stream disconnected".to_string()
+                            };
                             let _ = event_tx_clone.send(InternalAudioEvent::TrackDisconnected {
                                 track: TrackKind::System,
                                 device_id: None,
-                                reason: Some("system audio stream disconnected".to_string()),
+                                reason: Some(reason),
                             });
                         }
                     } else if stream_state == STREAM_STATE_STREAMING && !recovery.is_connected() {
@@ -2402,12 +2468,12 @@ fn connect_and_run(
                         sys_worker_handle.failed.store(true, Ordering::Release);
                     }
 
-                    if stream_state == STREAM_STATE_ERROR {
+                    if stream_state == STREAM_STATE_ERROR || stalled {
                         let mut last_retry =
                             last_sys_retry.lock().unwrap_or_else(|e| e.into_inner());
-                        if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500)
-                        {
+                        if now.saturating_duration_since(*last_retry) >= STREAM_RETRY_INTERVAL {
                             *last_retry = now;
+                            *last_frame = now;
                             true
                         } else {
                             false
