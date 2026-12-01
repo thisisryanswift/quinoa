@@ -1,6 +1,6 @@
 ---
 id: qui-p5ae
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-01T17:39:16Z
@@ -16,3 +16,9 @@ Address Opus/Astra review findings in quinoa_audio/src/device/ and lib.rs:
 2. Add PipeWire reconnect loop with backoff to run_monitor_thread so Call detection recovers if PipeWire is not ready at login or restarts mid-day (no eprintln + permanent exit).
 3. Filter out PipeWire stream.monitor=true peak-monitor nodes if present in registry properties.
 
+
+## Notes
+
+**2026-12-01T17:50:24Z**
+
+Verified 95b6f79: Standards & Spec pass. media.name self-exclusion, stream.monitor peak-meter filtering, and PipeWire reconnect loop with capped backoff + clear_stale verified. ./scripts/check.sh --mock passed (217 pytest, 33 cargo mock tests, ruff/mypy clean; real-audio skipped on host without libpipewire-0.3-dev).
