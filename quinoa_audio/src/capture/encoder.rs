@@ -1,5 +1,3 @@
-#![cfg(any(feature = "real-audio", test))]
-
 use hound::{WavSpec, WavWriter};
 use std::fs::File;
 use std::io::BufWriter;
@@ -8,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 pub struct AudioEncoder {
     writer: Arc<Mutex<Option<WavWriter<BufWriter<File>>>>>,
-    #[allow(dead_code)]
     spec: WavSpec,
 }
 
@@ -42,6 +39,30 @@ impl AudioEncoder {
             writer
                 .write_sample(sample)
                 .map_err(|e| format!("Failed to write sample: {:?}", e))?;
+        }
+        Ok(())
+    }
+
+    /// Write `frame_count` frames of silence (all-zero samples across all channels)
+    /// without closing or corrupting the WAV stream.
+    pub fn write_silence_frames(&self, frame_count: usize) -> Result<(), String> {
+        if frame_count == 0 {
+            return Ok(());
+        }
+        let total_samples = frame_count
+            .checked_mul(self.spec.channels as usize)
+            .ok_or_else(|| "silence frame count overflow".to_string())?;
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| "encoder writer mutex poisoned".to_string())?;
+        let writer = guard
+            .as_mut()
+            .ok_or_else(|| "encoder writer already finalized".to_string())?;
+        for _ in 0..total_samples {
+            writer
+                .write_sample(0i16)
+                .map_err(|e| format!("Failed to write silence sample: {:?}", e))?;
         }
         Ok(())
     }
@@ -116,5 +137,28 @@ mod tests {
         assert!(err.contains("poisoned"), "unexpected error: {}", err);
         let err = enc.finalize().unwrap_err();
         assert!(err.contains("poisoned"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_write_silence_frames_preserves_wav_spec_and_duration() {
+        let path = test_path("silence_pad.wav");
+        let _ = std::fs::remove_file(&path);
+        let enc = AudioEncoder::new(&path, 48000, 2).unwrap();
+        // 2 stereo frames of audio (4 samples)
+        enc.write_i16(&[1000, -1000, 2000, -2000]).unwrap();
+        // 100 stereo frames of silence (200 zero samples)
+        enc.write_silence_frames(100).unwrap();
+        // 1 stereo frame of audio after re-attach (2 samples)
+        enc.write_i16(&[3000, -3000]).unwrap();
+        enc.finalize().unwrap();
+
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 48000);
+        assert_eq!(reader.spec().channels, 2);
+        let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples.len(), 206);
+        assert_eq!(&samples[0..4], &[1000, -1000, 2000, -2000]);
+        assert!(samples[4..204].iter().all(|&s| s == 0));
+        assert_eq!(&samples[204..206], &[3000, -3000]);
     }
 }
