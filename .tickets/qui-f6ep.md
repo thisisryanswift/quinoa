@@ -1,6 +1,6 @@
 ---
 id: qui-f6ep
-status: open
+status: in_progress
 deps: [qui-ak04]
 links: []
 created: 2026-12-01T16:00:39Z
