@@ -116,7 +116,7 @@ impl DeviceMonitor {
     }
 
     #[cfg(not(feature = "real-audio"))]
-    #[pyo3(signature = (stream_id, application_name=None, node_name=None, media_name=None, application_process_id=None))]
+    #[pyo3(signature = (stream_id, application_name=None, node_name=None, media_name=None, application_process_id=None, stream_monitor=None))]
     fn inject_stream_started(
         &self,
         stream_id: u32,
@@ -124,6 +124,7 @@ impl DeviceMonitor {
         node_name: Option<String>,
         media_name: Option<String>,
         application_process_id: Option<u32>,
+        stream_monitor: Option<String>,
     ) -> PyResult<()> {
         let props = NodeProps {
             media_class: Some("Stream/Input/Audio"),
@@ -133,6 +134,7 @@ impl DeviceMonitor {
             application_name: application_name.as_deref(),
             media_name: media_name.as_deref(),
             application_process_id,
+            stream_monitor: stream_monitor.as_deref(),
         };
         if let Some(tracker_mutex) = &self.mock_tracker {
             if let Ok(mut tracker) = tracker_mutex.lock() {
@@ -172,6 +174,7 @@ impl DeviceMonitor {
             application_name: None,
             media_name: None,
             application_process_id: None,
+            stream_monitor: None,
         };
         if let Some(tracker_mutex) = &self.mock_tracker {
             if let Ok(mut tracker) = tracker_mutex.lock() {

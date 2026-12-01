@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "real-audio")]
 use pyo3::prelude::*;
 #[cfg(feature = "real-audio")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(feature = "real-audio")]
 use std::rc::Rc;
 #[cfg(feature = "real-audio")]
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Sender};
 #[cfg(feature = "real-audio")]
 use std::sync::Mutex;
 #[cfg(feature = "real-audio")]
@@ -34,6 +36,7 @@ pub struct NodeProps<'a> {
     pub application_name: Option<&'a str>,
     pub media_name: Option<&'a str>,
     pub application_process_id: Option<u32>,
+    pub stream_monitor: Option<&'a str>,
 }
 
 /// Unified event produced by `RegistryTracker`.
@@ -70,6 +73,13 @@ fn is_quinoa_identifier(value: Option<&str>) -> bool {
     }
 }
 
+fn is_stream_monitor(value: Option<&str>) -> bool {
+    match non_empty(value) {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"),
+        None => false,
+    }
+}
+
 /// Pure, PipeWire-independent tracker mapping registry global IDs to tracked audio nodes.
 pub struct RegistryTracker {
     self_pid: Option<u32>,
@@ -90,7 +100,9 @@ impl RegistryTracker {
                 return true;
             }
         }
-        is_quinoa_identifier(props.node_name) || is_quinoa_identifier(props.application_name)
+        is_quinoa_identifier(props.node_name)
+            || is_quinoa_identifier(props.application_name)
+            || is_quinoa_identifier(props.media_name)
     }
 
     pub fn handle_global_added(
@@ -126,7 +138,7 @@ impl RegistryTracker {
         }
 
         if media_class == "Stream/Input/Audio" {
-            if self.is_self_stream(props) {
+            if self.is_self_stream(props) || is_stream_monitor(props.stream_monitor) {
                 return None;
             }
 
@@ -178,6 +190,91 @@ impl RegistryTracker {
             })),
         }
     }
+
+    /// Clear all tracked registry globals after a PipeWire disconnect/restart
+    /// and synthesize `stream_ended` events for previously active input streams
+    /// so downstream Call detection does not retain stale streams.
+    #[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+    pub fn clear_stale(&mut self) -> Vec<StreamEvent> {
+        let mut ended_streams = Vec::new();
+        for (global_id, entry) in self.tracked.drain() {
+            if let TrackedGlobal::InputStream {
+                application_name,
+                node_name,
+                media_name,
+            } = entry
+            {
+                ended_streams.push(StreamEvent {
+                    type_: "stream_ended".to_string(),
+                    stream_id: global_id,
+                    application_name,
+                    node_name,
+                    media_name,
+                });
+            }
+        }
+        ended_streams
+    }
+}
+
+#[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
+#[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+enum MonitorSessionOutcome {
+    Stopped,
+    Disconnected(String),
+}
+
+#[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+fn next_backoff(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max)
+}
+
+/// Wait up to `delay`, waking immediately if `stop_rx` receives a stop signal
+/// or its sender disconnects. Returns `true` when the loop should exit.
+#[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+fn wait_for_reconnect_or_stop(stop_rx: &Receiver<()>, delay: Duration) -> bool {
+    match stop_rx.recv_timeout(delay) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+    }
+}
+
+#[cfg_attr(not(feature = "real-audio"), allow(dead_code))]
+fn run_monitor_loop<F>(
+    stop_rx: &Receiver<()>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut run_once: F,
+) where
+    F: FnMut(&Receiver<()>) -> MonitorSessionOutcome,
+{
+    let mut backoff = initial_backoff;
+    loop {
+        match stop_rx.try_recv() {
+            Ok(()) | Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {}
+        }
+
+        let started_at = Instant::now();
+        match run_once(stop_rx) {
+            MonitorSessionOutcome::Stopped => return,
+            MonitorSessionOutcome::Disconnected(_reason) => {
+                // Reset backoff if the connection was healthy before dropping.
+                if started_at.elapsed() >= max_backoff {
+                    backoff = initial_backoff;
+                }
+                if wait_for_reconnect_or_stop(stop_rx, backoff) {
+                    return;
+                }
+                backoff = next_backoff(backoff, max_backoff);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "real-audio")]
@@ -187,9 +284,7 @@ pub fn start_monitoring() -> PyResult<DeviceMonitor> {
     let (stop_tx, stop_rx) = channel();
 
     let handle = thread::spawn(move || {
-        if let Err(e) = run_monitor_thread(event_tx, stream_tx, stop_rx) {
-            eprintln!("Device monitor thread error: {}", e);
-        }
+        run_monitor_thread(event_tx, stream_tx, stop_rx);
     });
 
     Ok(DeviceMonitor {
@@ -205,19 +300,79 @@ fn run_monitor_thread(
     event_tx: Sender<DeviceEvent>,
     stream_tx: Sender<StreamEvent>,
     stop_rx: Receiver<()>,
-) -> Result<(), String> {
+) {
     pw::init();
 
-    let mainloop =
-        MainLoopRc::new(None).map_err(|e| format!("Failed to create main loop: {:?}", e))?;
-    let context = ContextRc::new(&mainloop, None)
-        .map_err(|e| format!("Failed to create context: {:?}", e))?;
-    let core = context
-        .connect_rc(None)
-        .map_err(|e| format!("Failed to connect to core: {:?}", e))?;
-    let registry = core
-        .get_registry_rc()
-        .map_err(|e| format!("Failed to get registry: {:?}", e))?;
+    let stop_rx = Rc::new(stop_rx);
+    let mut had_disconnect = false;
+
+    run_monitor_loop(
+        &stop_rx,
+        INITIAL_RECONNECT_BACKOFF,
+        MAX_RECONNECT_BACKOFF,
+        |_| {
+            let outcome = run_pipewire_monitor_session(
+                &event_tx,
+                &stream_tx,
+                Rc::clone(&stop_rx),
+                had_disconnect,
+            );
+            if matches!(outcome, MonitorSessionOutcome::Disconnected(_)) {
+                had_disconnect = true;
+            }
+            outcome
+        },
+    );
+}
+
+#[cfg(feature = "real-audio")]
+fn run_pipewire_monitor_session(
+    event_tx: &Sender<DeviceEvent>,
+    stream_tx: &Sender<StreamEvent>,
+    stop_rx: Rc<Receiver<()>>,
+    is_reconnect: bool,
+) -> MonitorSessionOutcome {
+    let mainloop = match MainLoopRc::new(None) {
+        Ok(ml) => ml,
+        Err(e) => {
+            return MonitorSessionOutcome::Disconnected(format!(
+                "Failed to create main loop: {:?}",
+                e
+            ));
+        }
+    };
+    let context = match ContextRc::new(&mainloop, None) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            return MonitorSessionOutcome::Disconnected(format!(
+                "Failed to create context: {:?}",
+                e
+            ));
+        }
+    };
+    let core = match context.connect_rc(None) {
+        Ok(core) => core,
+        Err(e) => {
+            return MonitorSessionOutcome::Disconnected(format!(
+                "Failed to connect to core: {:?}",
+                e
+            ));
+        }
+    };
+    let registry = match core.get_registry_rc() {
+        Ok(reg) => reg,
+        Err(e) => {
+            return MonitorSessionOutcome::Disconnected(format!("Failed to get registry: {:?}", e));
+        }
+    };
+
+    if is_reconnect {
+        let _ = event_tx.send(DeviceEvent {
+            type_: "reconnected".to_string(),
+            device_id: None,
+            device_name: None,
+        });
+    }
 
     let tracker = Rc::new(RefCell::new(RegistryTracker::new(Some(std::process::id()))));
     let tracker_add = Rc::clone(&tracker);
@@ -225,8 +380,23 @@ fn run_monitor_thread(
 
     let event_tx_add = event_tx.clone();
     let stream_tx_add = stream_tx.clone();
-    let event_tx_remove = event_tx;
-    let stream_tx_remove = stream_tx;
+    let event_tx_remove = event_tx.clone();
+    let stream_tx_remove = stream_tx.clone();
+
+    let disconnect_reason: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let disconnect_reason_core = Rc::clone(&disconnect_reason);
+    let loop_for_error = mainloop.clone();
+
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _seq, res, message| {
+            if id == pw::core::PW_ID_CORE {
+                *disconnect_reason_core.borrow_mut() =
+                    Some(format!("PipeWire core error (res={}): {}", res, message));
+                loop_for_error.quit();
+            }
+        })
+        .register();
 
     // Listener for registry events
     let _listener = registry
@@ -243,6 +413,7 @@ fn run_monitor_thread(
                     application_process_id: props
                         .get("application.process.id")
                         .and_then(|s| s.parse::<u32>().ok()),
+                    stream_monitor: props.get("stream.monitor"),
                 };
                 if let Some(event) = tracker_add
                     .borrow_mut()
@@ -274,18 +445,45 @@ fn run_monitor_thread(
         .register();
 
     // Watchdog/Stop check
+    let stop_requested = Rc::new(Cell::new(false));
+    let stop_requested_timer = Rc::clone(&stop_requested);
+    let stop_rx_timer = Rc::clone(&stop_rx);
     let loop_clone = mainloop.clone();
-    let timer = mainloop.loop_().add_timer(move |_| {
-        if stop_rx.try_recv().is_ok() {
-            loop_clone.quit();
-        }
-    });
+    let timer = mainloop
+        .loop_()
+        .add_timer(move |_| match stop_rx_timer.try_recv() {
+            Ok(()) | Err(TryRecvError::Disconnected) => {
+                stop_requested_timer.set(true);
+                loop_clone.quit();
+            }
+            Err(TryRecvError::Empty) => {}
+        });
 
-    let timeout = std::time::Duration::from_millis(200);
+    let timeout = Duration::from_millis(200);
     timer.update_timer(Some(timeout), Some(timeout));
 
     mainloop.run();
-    Ok(())
+
+    if stop_requested.get() {
+        return MonitorSessionOutcome::Stopped;
+    }
+
+    // Clear stale registry state and notify downstream Call detection that
+    // previously tracked streams ended before reconnecting.
+    for ended_stream in tracker.borrow_mut().clear_stale() {
+        let _ = stream_tx.send(ended_stream);
+    }
+    let _ = event_tx.send(DeviceEvent {
+        type_: "disconnected".to_string(),
+        device_id: None,
+        device_name: None,
+    });
+
+    let reason = disconnect_reason
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| "PipeWire monitor main loop exited unexpectedly".to_string());
+    MonitorSessionOutcome::Disconnected(reason)
 }
 
 #[cfg(test)]
@@ -304,6 +502,7 @@ mod tests {
             application_name: None,
             media_name: None,
             application_process_id: None,
+            stream_monitor: None,
         };
 
         let added = tracker.handle_global_added(42, &props);
@@ -343,6 +542,7 @@ mod tests {
             application_name: None,
             media_name: None,
             application_process_id: None,
+            stream_monitor: None,
         };
 
         let added = tracker.handle_global_added(77, &props);
@@ -378,6 +578,7 @@ mod tests {
             application_name: Some("Google Chrome"),
             media_name: Some("Google Meet - Weekly Sync"),
             application_process_id: Some(12345),
+            stream_monitor: None,
         };
 
         let started = tracker.handle_global_added(105, &props);
@@ -480,6 +681,43 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            // Realistic pw_stream_new default: node.name is python3.12, application.name is None,
+            // and the stream name lands in media.name ("quinoa-mic").
+            (
+                305,
+                NodeProps {
+                    media_class: Some("Stream/Input/Audio"),
+                    node_name: Some("python3.12"),
+                    application_name: None,
+                    media_name: Some("quinoa-mic"),
+                    application_process_id: None,
+                    ..Default::default()
+                },
+            ),
+            // Own system capture stream identified only by media.name ("quinoa-sys")
+            (
+                306,
+                NodeProps {
+                    media_class: Some("Stream/Input/Audio"),
+                    node_name: Some("python3.12"),
+                    application_name: Some("python3.12"),
+                    media_name: Some("quinoa-sys"),
+                    application_process_id: Some(5555),
+                    ..Default::default()
+                },
+            ),
+            // Case-insensitive quinoa* media.name
+            (
+                307,
+                NodeProps {
+                    media_class: Some("Stream/Input/Audio"),
+                    node_name: Some("python3.12"),
+                    application_name: None,
+                    media_name: Some("Quinoa_monitor"),
+                    application_process_id: None,
+                    ..Default::default()
+                },
+            ),
         ];
 
         for (id, props) in self_cases {
@@ -491,5 +729,210 @@ mod tests {
             );
             assert_eq!(tracker.handle_global_removed(id), None);
         }
+
+        // Another Python process's non-Quinoa input stream must still be detected.
+        let external_python = NodeProps {
+            media_class: Some("Stream/Input/Audio"),
+            node_name: Some("python3.12"),
+            application_name: None,
+            media_name: Some("voice-assistant"),
+            application_process_id: Some(7777),
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.handle_global_added(308, &external_python),
+            Some(MonitorEvent::Stream(StreamEvent {
+                type_: "stream_started".to_string(),
+                stream_id: 308,
+                application_name: None,
+                node_name: Some("python3.12".to_string()),
+                media_name: Some("voice-assistant".to_string()),
+            }))
+        );
+    }
+
+    #[test]
+    fn stream_monitor_peak_meter_nodes_are_ignored() {
+        let mut tracker = RegistryTracker::new(Some(9999));
+
+        for (id, app, value) in [
+            (401, "plasma-pa", "true"),
+            (402, "PulseAudio Volume Control", "TRUE"),
+            (403, "pavucontrol", "1"),
+        ] {
+            let props = NodeProps {
+                media_class: Some("Stream/Input/Audio"),
+                node_name: Some("Peak detect"),
+                application_name: Some(app),
+                media_name: Some("Peak detect"),
+                application_process_id: Some(8888),
+                stream_monitor: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(
+                tracker.handle_global_added(id, &props),
+                None,
+                "expected peak-monitor stream {} ({}) to be ignored",
+                id,
+                value
+            );
+            assert_eq!(tracker.handle_global_removed(id), None);
+        }
+
+        // Explicit stream.monitor = "false" is a normal input stream and must still be tracked.
+        let normal_props = NodeProps {
+            media_class: Some("Stream/Input/Audio"),
+            node_name: Some("Zoom"),
+            application_name: Some("Zoom"),
+            media_name: Some("Meeting"),
+            application_process_id: Some(8889),
+            stream_monitor: Some("false"),
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.handle_global_added(404, &normal_props),
+            Some(MonitorEvent::Stream(StreamEvent {
+                type_: "stream_started".to_string(),
+                stream_id: 404,
+                application_name: Some("Zoom".to_string()),
+                node_name: Some("Zoom".to_string()),
+                media_name: Some("Meeting".to_string()),
+            }))
+        );
+    }
+
+    #[test]
+    fn clear_stale_resets_tracker_and_emits_stream_ended_for_active_streams() {
+        let mut tracker = RegistryTracker::new(Some(9999));
+
+        let mic_props = NodeProps {
+            media_class: Some("Audio/Source"),
+            node_name: Some("alsa_input.usb-Yeti"),
+            node_description: Some("Blue Yeti"),
+            ..Default::default()
+        };
+        assert!(tracker.handle_global_added(10, &mic_props).is_some());
+
+        let chrome_props = NodeProps {
+            media_class: Some("Stream/Input/Audio"),
+            node_name: Some("Chromium input"),
+            application_name: Some("Google Chrome"),
+            media_name: Some("Google Meet"),
+            application_process_id: Some(1111),
+            ..Default::default()
+        };
+        assert!(tracker.handle_global_added(20, &chrome_props).is_some());
+
+        let slack_props = NodeProps {
+            media_class: Some("Stream/Input/Audio"),
+            node_name: Some("slack-mic"),
+            application_name: Some("Slack"),
+            media_name: Some("Huddle"),
+            application_process_id: Some(2222),
+            ..Default::default()
+        };
+        assert!(tracker.handle_global_added(21, &slack_props).is_some());
+
+        let mut ended = tracker.clear_stale();
+        ended.sort_by_key(|ev| ev.stream_id);
+        assert_eq!(
+            ended,
+            vec![
+                StreamEvent {
+                    type_: "stream_ended".to_string(),
+                    stream_id: 20,
+                    application_name: Some("Google Chrome".to_string()),
+                    node_name: Some("Chromium input".to_string()),
+                    media_name: Some("Google Meet".to_string()),
+                },
+                StreamEvent {
+                    type_: "stream_ended".to_string(),
+                    stream_id: 21,
+                    application_name: Some("Slack".to_string()),
+                    node_name: Some("slack-mic".to_string()),
+                    media_name: Some("Huddle".to_string()),
+                },
+            ]
+        );
+
+        // Stale globals (devices and streams) are completely cleared.
+        assert_eq!(tracker.handle_global_removed(10), None);
+        assert_eq!(tracker.handle_global_removed(20), None);
+        assert_eq!(tracker.handle_global_removed(21), None);
+        assert!(tracker.clear_stale().is_empty());
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps_at_maximum() {
+        let max = Duration::from_secs(10);
+        let mut delay = Duration::from_millis(500);
+        let mut observed = Vec::new();
+        for _ in 0..6 {
+            observed.push(delay);
+            delay = next_backoff(delay, max);
+        }
+        assert_eq!(
+            observed,
+            vec![
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(10),
+            ]
+        );
+        assert_eq!(next_backoff(delay, max), max);
+    }
+
+    #[test]
+    fn reconnect_loop_retries_after_disconnect_and_stops_cleanly() {
+        let (_stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let mut attempts = 0;
+
+        run_monitor_loop(
+            &stop_rx,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            |_rx| {
+                attempts += 1;
+                if attempts < 3 {
+                    MonitorSessionOutcome::Disconnected(format!("attempt {} failed", attempts))
+                } else {
+                    MonitorSessionOutcome::Stopped
+                }
+            },
+        );
+
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn reconnect_loop_wakes_immediately_when_stop_sent_during_backoff() {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let mut attempts = 0;
+
+        let started = Instant::now();
+        run_monitor_loop(
+            &stop_rx,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            |_rx| {
+                attempts += 1;
+                let tx = stop_tx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = tx.send(());
+                });
+                MonitorSessionOutcome::Disconnected("pipewire unavailable".to_string())
+            },
+        );
+
+        assert_eq!(attempts, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected cooperative stop during backoff, elapsed {:?}",
+            started.elapsed()
+        );
     }
 }
