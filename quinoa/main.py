@@ -235,9 +235,41 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def should_start_minimized(args_minimized: bool, *, tray_visible: bool) -> bool:
-    """Return True only when --minimized was requested and the system tray is available."""
-    return bool(args_minimized and tray_visible)
+def should_start_minimized(args_minimized: bool, *, tray_visible: bool = False) -> bool:
+    """Return True whenever --minimized was requested.
+
+    Under KDE Plasma login, StatusNotifierWatcher may not be registered yet;
+    Quinoa stays hidden and retries tray readiness instead of flashing open.
+    """
+    _ = tray_visible
+    return bool(args_minimized)
+
+
+def configure_startup_window(
+    app: QApplication,
+    window: MainWindow,
+    *,
+    minimized: bool,
+    tray_retry_interval_ms: int = 1000,
+    tray_max_retries: int = 30,
+) -> None:
+    """Configure quit-on-close, bounded tray retry, and initial window visibility."""
+    tray_visible = window.tray_manager.is_visible()
+    if tray_visible or minimized:
+        # Keep the app alive in the background when minimized to tray, waiting
+        # for Plasma StatusNotifier at login, or when the Hover Pill hides.
+        app.setQuitOnLastWindowClosed(False)
+
+    if not tray_visible and minimized:
+        window.ensure_tray_ready(
+            retry_interval_ms=tray_retry_interval_ms,
+            max_retries=tray_max_retries,
+        )
+
+    if should_start_minimized(minimized, tray_visible=tray_visible):
+        logger.info("Starting minimized to system tray")
+    else:
+        window.showMaximized()
 
 
 def main():
@@ -249,16 +281,7 @@ def main():
     app.setWindowIcon(load_app_icon())
 
     window = MainWindow()
-    tray_visible = window.tray_manager.is_visible()
-    if tray_visible:
-        # Keep the app alive in the background when minimized to tray or when
-        # the Hover Pill overlay hides.
-        app.setQuitOnLastWindowClosed(False)
-
-    if should_start_minimized(args.minimized, tray_visible=tray_visible):
-        logger.info("Starting minimized to system tray")
-    else:
-        window.showMaximized()
+    configure_startup_window(app, window, minimized=args.minimized)
 
     bridge = SigintBridge()
     bridge.quit_requested.connect(window.request_quit)

@@ -318,11 +318,11 @@ def test_hover_pill_apply_call_status_maps_all_lifecycle_transitions(
     qapp: QApplication,
 ) -> None:
     """apply_call_status drives Call prompt, Recording, Auto-Stop Countdown, and hiding."""
-    from quinoa.audio.call_controller import ActiveStream, CallState, CallStatus, MeetingLink
+    from quinoa.audio.call_controller import CallState, CallStatus, CallStream, MeetingLink
     from quinoa.ui.hover_pill import HoverPill, HoverPillState
 
     pill = HoverPill()
-    stream = ActiveStream(stream_id=1, application_name="Firefox")
+    stream = CallStream(stream_id=1, application_name="Firefox")
 
     # 1. CALL_ACTIVE with should_prompt -> Call prompt with matched Meeting title
     pill.apply_call_status(
@@ -331,7 +331,7 @@ def test_hover_pill_apply_call_status_maps_all_lifecycle_transitions(
             call_active=True,
             should_prompt=True,
             prompt_dismissed=False,
-            active_streams=(stream,),
+            call_streams=(stream,),
             primary_app_name="Firefox",
         ),
         meeting_link=MeetingLink(event_id="evt-1", title="Design Review", is_impromptu=False),
@@ -346,7 +346,7 @@ def test_hover_pill_apply_call_status_maps_all_lifecycle_transitions(
             call_active=True,
             should_prompt=False,
             prompt_dismissed=False,
-            active_streams=(stream,),
+            call_streams=(stream,),
             primary_app_name="Firefox",
         )
     )
@@ -359,7 +359,7 @@ def test_hover_pill_apply_call_status_maps_all_lifecycle_transitions(
             call_active=False,
             should_prompt=False,
             prompt_dismissed=False,
-            active_streams=(),
+            call_streams=(),
             primary_app_name=None,
             auto_stop_remaining_seconds=12.3,
         )
@@ -375,7 +375,7 @@ def test_hover_pill_apply_call_status_maps_all_lifecycle_transitions(
             call_active=False,
             should_prompt=False,
             prompt_dismissed=False,
-            active_streams=(),
+            call_streams=(),
             primary_app_name=None,
         )
     )
@@ -389,7 +389,7 @@ def test_hover_pill_apply_call_status_maps_all_lifecycle_transitions(
             call_active=True,
             should_prompt=False,
             prompt_dismissed=True,
-            active_streams=(stream,),
+            call_streams=(stream,),
             primary_app_name="Firefox",
         )
     )
@@ -435,4 +435,265 @@ def test_hover_pill_uses_injected_layer_shell_adapter_and_paints_vu_meter(
     assert not pixmap.isNull()
     assert pixmap.width() > 0
     assert pixmap.height() > 0
+    pill.close()
+
+
+def test_layer_shell_backend_activates_via_python_bindings_without_global_env_var(
+    qapp: QApplication,
+) -> None:
+    """LayerShellQtBackend works on Wayland without QT_WAYLAND_SHELL_INTEGRATION and wires setScope."""
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QMargins
+
+    from quinoa.ui.layer_shell import LayerShellQtBackend
+
+    calls: list[tuple[str, object]] = []
+
+    class _FakeLayerWindow:
+        def setLayer(self, layer: int) -> None:
+            calls.append(("setLayer", layer))
+
+        def setAnchors(self, anchors: int) -> None:
+            calls.append(("setAnchors", anchors))
+
+        def setExclusiveZone(self, zone: int) -> None:
+            calls.append(("setExclusiveZone", zone))
+
+        def setKeyboardInteractivity(self, mode: int) -> None:
+            calls.append(("setKeyboardInteractivity", mode))
+
+        def setMargins(self, margins: QMargins) -> None:
+            calls.append(
+                ("setMargins", (margins.left(), margins.top(), margins.right(), margins.bottom()))
+            )
+
+        def setScope(self, scope: str) -> None:
+            calls.append(("setScope", scope))
+
+    fake_bindings = SimpleNamespace(
+        Window=SimpleNamespace(get=lambda _qwin: _FakeLayerWindow()),
+    )
+
+    backend = LayerShellQtBackend(
+        platform_name="wayland",
+        env={},  # Notably NO QT_WAYLAND_SHELL_INTEGRATION=layer-shell!
+        python_bindings=fake_bindings,
+    )
+    assert backend.is_available() is True
+
+    widget = QWidget()
+    cfg = SurfaceConfig(
+        anchor=SurfaceAnchor.TOP_RIGHT,
+        margin_top=10,
+        margin_right=14,
+        margin_bottom=12,
+        margin_left=8,
+        namespace="quinoa-hover-pill",
+    )
+    assert backend.apply_surface(widget, cfg) is True
+    assert ("setExclusiveZone", 0) in calls
+    assert ("setMargins", (8, 10, 14, 12)) in calls
+    assert ("setScope", "quinoa-hover-pill") in calls
+    widget.close()
+
+
+def test_layer_shell_backend_ctypes_blocks_bundled_pyqt6_qt_abi_mismatch(
+    qapp: QApplication,
+) -> None:
+    """Guarded ctypes skips system libLayerShellQtInterface when PyQt6 uses bundled Qt6."""
+    from quinoa.ui.layer_shell import LayerShellQtBackend
+
+    loader_called: list[str] = []
+
+    def _loader(name: str) -> object:
+        loader_called.append(name)
+        raise AssertionError("Should not load system library against bundled PyQt6 Qt6")
+
+    backend = LayerShellQtBackend(
+        platform_name="wayland",
+        env={},
+        python_bindings=None,
+        probe_python_bindings=False,
+        qt_lib_dir="/tmp/venv/lib/python3.13/site-packages/PyQt6/Qt6/lib",
+        library_loader=_loader,
+    )
+    assert backend.is_available() is False
+    assert loader_called == []
+
+
+def test_layer_shell_backend_ctypes_activates_with_system_qt_and_wires_scope(
+    qapp: QApplication,
+) -> None:
+    """Guarded ctypes activates on system Qt6, verifies symbols, and wires SurfaceConfig.namespace."""
+    from quinoa.ui.layer_shell import (
+        _SYMBOL_SET_ANCHORS,
+        _SYMBOL_SET_EXCLUSIVE_ZONE,
+        _SYMBOL_SET_KEYBOARD_INTERACTIVITY,
+        _SYMBOL_SET_LAYER,
+        _SYMBOL_SET_MARGINS,
+        _SYMBOL_WINDOW_GET,
+        LayerShellQtBackend,
+    )
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def _make_fn(name: str, return_val: object = None):
+        def _fn(*args: object) -> object:
+            calls.append((name, args))
+            return return_val
+
+        return _fn
+
+    fake_lib = type("FakeCDLL", (), {})()
+    setattr(fake_lib, _SYMBOL_WINDOW_GET, _make_fn("get", 0xCAFE))
+    setattr(fake_lib, _SYMBOL_SET_LAYER, _make_fn("setLayer"))
+    setattr(fake_lib, _SYMBOL_SET_ANCHORS, _make_fn("setAnchors"))
+    setattr(fake_lib, _SYMBOL_SET_EXCLUSIVE_ZONE, _make_fn("setExclusiveZone"))
+    setattr(fake_lib, _SYMBOL_SET_KEYBOARD_INTERACTIVITY, _make_fn("setKeyboardInteractivity"))
+    setattr(fake_lib, _SYMBOL_SET_MARGINS, _make_fn("setMargins"))
+
+    scopes: list[tuple[object, str]] = []
+
+    backend = LayerShellQtBackend(
+        platform_name="wayland",
+        env={},
+        probe_python_bindings=False,
+        qt_lib_dir="/usr/lib64",
+        library_loader=lambda _name: fake_lib,
+        scope_setter=lambda lw, ns: scopes.append((lw, ns)),
+    )
+    assert backend.is_available() is True
+
+    widget = QWidget()
+    cfg = SurfaceConfig(anchor=SurfaceAnchor.BOTTOM_LEFT, namespace="quinoa-custom-scope")
+    assert backend.apply_surface(widget, cfg) is True
+    assert any(name == "get" for name, _ in calls)
+    assert any(name == "setLayer" for name, _ in calls)
+    assert any(name == "setAnchors" for name, _ in calls)
+    assert any(name == "setExclusiveZone" for name, _ in calls)
+    assert any(name == "setKeyboardInteractivity" for name, _ in calls)
+    assert any(name == "setMargins" for name, _ in calls)
+    assert scopes == [(0xCAFE, "quinoa-custom-scope")]
+    widget.close()
+
+
+def test_create_surface_adapter_real_backend_falls_back_cleanly_on_bundled_pyqt6(
+    qapp: QApplication,
+) -> None:
+    """Real create_surface_adapter(platform_name='wayland') never crashes on bundled PyQt6."""
+    adapter = create_surface_adapter(platform_name="wayland", env={})
+    # In this venv, PyQt6 bundles Qt6 and no LayerShellQt Python bindings are installed,
+    # so the real backend must safely degrade to ToolWindowSurfaceAdapter.
+    assert adapter.mode is SurfaceMode.TOOL_WINDOW_FALLBACK
+    assert isinstance(adapter, ToolWindowSurfaceAdapter)
+
+
+def test_hover_pill_preserves_amber_warning_and_elapsed_timer_from_countdown_to_recording(
+    qapp: QApplication,
+) -> None:
+    """Returning from Auto-Stop Countdown to Recording preserves track warning and elapsed time."""
+    from quinoa.audio.call_controller import CallState, CallStatus, CallStream
+    from quinoa.ui.hover_pill import HoverPill, HoverPillState
+
+    pill = HoverPill()
+    warning = "Microphone disconnected — reconnecting"
+    pill.show_recording(
+        elapsed_seconds=95.0,
+        mic_level=0.7,
+        system_level=0.3,
+        track_warning=warning,
+    )
+    assert pill.elapsed_text == "01:35"
+    assert pill.current_track_warning == warning
+    assert not pill.track_warning_dot.isHidden()
+
+    # Transition to Auto-Stop Countdown
+    pill.apply_call_status(
+        CallStatus(
+            state=CallState.AUTO_STOP_COUNTDOWN,
+            call_active=False,
+            should_prompt=False,
+            prompt_dismissed=False,
+            call_streams=(),
+            primary_app_name=None,
+            auto_stop_remaining_seconds=10.0,
+        )
+    )
+    assert pill.state is HoverPillState.AUTO_STOP_COUNTDOWN
+
+    # Return to Recording (e.g. Keep Recording or Call reconnect)
+    stream = CallStream(stream_id=7, application_name="Google Chrome")
+    pill.apply_call_status(
+        CallStatus(
+            state=CallState.RECORDING,
+            call_active=True,
+            should_prompt=False,
+            prompt_dismissed=False,
+            call_streams=(stream,),
+            primary_app_name="Google Chrome",
+        )
+    )
+    assert pill.state is HoverPillState.RECORDING
+    assert pill.elapsed_text == "01:35"
+    assert pill.current_track_warning == warning
+    assert not pill.track_warning_dot.isHidden()
+    assert pill.track_warning_dot.toolTip() == warning
+    pill.close()
+
+
+def test_hover_pill_error_state_displays_message_survives_poll_and_dismisses(
+    qapp: QApplication,
+) -> None:
+    """Error state shows failure message, survives IDLE/CALL_ACTIVE polls, and dismisses cleanly."""
+    from PyQt6.QtCore import QEventLoop, QTimer
+
+    from quinoa.audio.call_controller import CallState, CallStatus, CallStream
+    from quinoa.ui.hover_pill import HoverPill, HoverPillState
+
+    pill = HoverPill(post_stop_duration_ms=40)
+    pill.show_error("Save failed: No space left on device")
+
+    assert pill.state is HoverPillState.ERROR
+    assert pill.isVisible()
+    assert pill.error_text == "Save failed: No space left on device"
+
+    # Survives IDLE transition right after failed stop
+    pill.apply_call_status(
+        CallStatus(
+            state=CallState.IDLE,
+            call_active=False,
+            should_prompt=False,
+            prompt_dismissed=False,
+            call_streams=(),
+            primary_app_name=None,
+        )
+    )
+    assert pill.state is HoverPillState.ERROR
+
+    # Survives CALL_ACTIVE poll right after failed quick-start
+    stream = CallStream(stream_id=9, application_name="Firefox")
+    pill.apply_call_status(
+        CallStatus(
+            state=CallState.CALL_ACTIVE,
+            call_active=True,
+            should_prompt=True,
+            prompt_dismissed=False,
+            call_streams=(stream,),
+            primary_app_name="Firefox",
+        )
+    )
+    assert pill.state is HoverPillState.ERROR
+
+    # Dismiss button hides immediately
+    pill.error_dismiss_button.click()
+    assert pill.state is HoverPillState.HIDDEN
+    assert not pill.isVisible()
+
+    # Auto-hides when timer elapses
+    pill.show_error("No microphone available")
+    loop = QEventLoop()
+    QTimer.singleShot(120, loop.quit)
+    loop.exec()
+    assert pill.state is HoverPillState.HIDDEN
     pill.close()

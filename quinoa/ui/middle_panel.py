@@ -262,6 +262,8 @@ class MiddlePanel(QWidget):
         self._disconnected_tracks: dict[str, str] = {}
         self._last_mic_level: float = 0.0
         self._last_system_level: float = 0.0
+        self.last_start_error: str | None = None
+        self.last_stop_error: str | None = None
         self._silence_start_time: float | None = None  # When silence was first detected
         self._silence_notified = False  # Whether we've already notified for this silence period
 
@@ -1148,23 +1150,32 @@ class MiddlePanel(QWidget):
         return False
 
     def _check_bluetooth_a2dp_warning(self, mic_id: str | None) -> bool:
-        """Return True if recording should proceed; never block in Follow System Default or when a working default mic exists."""
-        if mic_id is None or self._has_working_default_mic():
-            return True
+        """Return True if recording should proceed.
 
-        for device in self.devices:
-            if device.id == mic_id and device.is_bluetooth:
-                profile = getattr(device, "bluetooth_profile", None)
-                if profile and "a2dp" in profile.lower():
-                    reply = QMessageBox.warning(
-                        self,
-                        "Bluetooth Warning",
-                        f"'{device.name}' is in A2DP mode. Mic may not work.\nContinue?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    if reply == QMessageBox.StandardButton.No:
-                        return False
+        In Follow System Default mode (``mic_id is None``), skip the warning when
+        a working default microphone exists. When a manual microphone override is
+        selected, always check that explicitly selected device.
+        """
+        if mic_id is None:
+            if self._has_working_default_mic():
+                return True
+            mics = [d for d in self.devices if d.device_type == quinoa_audio.DeviceType.Microphone]
+            target = next((d for d in mics if d.is_default), mics[0] if mics else None)
+        else:
+            target = next((d for d in self.devices if d.id == mic_id), None)
+
+        if target is not None and target.is_bluetooth:
+            profile = getattr(target, "bluetooth_profile", None)
+            if profile and "a2dp" in profile.lower():
+                reply = QMessageBox.warning(
+                    self,
+                    "Bluetooth Warning",
+                    f"'{target.name}' is in A2DP mode. Mic may not work.\nContinue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.No:
+                    return False
         return True
 
     @property
@@ -1545,10 +1556,11 @@ class MiddlePanel(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to toggle pause: {str(e)}")
 
-    def _check_disk_space(self) -> bool:
+    def _check_disk_space(self, *, show_dialog: bool = True) -> bool:
         """Check if there's enough disk space for recording."""
         output_dir = config.get("output_dir")
         if not output_dir:
+            self.last_start_error = "Output directory not set"
             return False
 
         try:
@@ -1556,11 +1568,14 @@ class MiddlePanel(QWidget):
                 return True
             total, used, free = shutil.disk_usage(output_dir)
             if free < MIN_DISK_SPACE_BYTES:
-                QMessageBox.warning(
-                    self,
-                    "Low Disk Space",
-                    f"Only {free // (1024 * 1024)} MB free in {output_dir}.",
-                )
+                free_mb = free // (1024 * 1024)
+                self.last_start_error = f"Low disk space ({free_mb} MB free)"
+                if show_dialog and self.isVisible():
+                    QMessageBox.warning(
+                        self,
+                        "Low Disk Space",
+                        f"Only {free_mb} MB free in {output_dir}.",
+                    )
                 return False
         except Exception as e:
             logger.warning("Failed to check disk space: %s", e)
@@ -1624,14 +1639,18 @@ class MiddlePanel(QWidget):
         title: str | None = None,
     ) -> bool:
         """Start recording immediately without modal dialogs (used by Hover Pill)."""
+        self.last_start_error = None
         if self.recording_session:
             return False
         if not self._has_microphone:
+            self.last_start_error = "No microphone available"
             logger.warning("Cannot start quick recording: no microphones available")
             return False
-        if not self._check_disk_space():
+        if not self._check_disk_space(show_dialog=False):
             return False
         self._do_start_recording(event_id, title)
+        if self.recording_session is None and self.last_start_error is None:
+            self.last_start_error = "Failed to start recording"
         return self.recording_session is not None
 
     def stop_recording(self) -> None:
@@ -1697,6 +1716,7 @@ class MiddlePanel(QWidget):
 
             base_dir = config.get("output_dir")
             if not base_dir:
+                self.last_start_error = "Output directory not set"
                 if self.isVisible():
                     QMessageBox.critical(self, "Error", "Output directory not set.")
                 return
@@ -1783,6 +1803,7 @@ class MiddlePanel(QWidget):
                 self.on_history_changed()
 
         except Exception as e:
+            self.last_start_error = f"Failed to start recording: {e}"
             if self.isVisible():
                 QMessageBox.critical(self, "Error", f"Failed to start recording: {str(e)}")
             else:
@@ -1800,6 +1821,7 @@ class MiddlePanel(QWidget):
         except Exception as e:
             stop_error = e
             logger.error("Error stopping session for %s: %s", rec_id, e)
+        self.last_stop_error = str(stop_error) if stop_error is not None else None
 
         # Save notes while the recording is still the active context
         self._save_notes()

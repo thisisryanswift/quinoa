@@ -139,6 +139,8 @@ class SettingsDialog(QDialog):
     # Emitted when calendar connection status changes
     calendar_connected = pyqtSignal()
     calendar_disconnected = pyqtSignal()
+    # Emitted when Call Ignore List is saved so active Call detection reconciles immediately
+    call_ignore_list_changed = pyqtSignal(list)
 
     def __init__(self, parent=None, *, autostart_path: Path | None = None):
         super().__init__(parent)
@@ -427,7 +429,9 @@ class SettingsDialog(QDialog):
         config.set("notify_video_only", self.notify_video_only_checkbox.isChecked())
         config.set("reminder_grace_period_minutes", self.grace_period_spin.value())
         config.set("start_minimized_on_login", autostart_enabled)
-        config.set("call_ignore_list", self.get_call_ignore_list())
+        ignored_apps = self.get_call_ignore_list()
+        config.set("call_ignore_list", ignored_apps)
+        self.call_ignore_list_changed.emit(ignored_apps)
         self.accept()
 
     def _on_models_fetched(self, models: list[str]) -> None:

@@ -192,9 +192,13 @@ class MainWindow(QMainWindow):
         # Setup shortcuts
         self._setup_shortcuts()
 
-        # Setup tray icon
+        # Setup tray icon (with bounded retry timer for KDE Plasma login StatusNotifier race)
         self.tray_manager = TrayIconManager(self)
         self.tray_manager.setup()
+        self._tray_retry_timer = QTimer(self)
+        self._tray_retry_timer.timeout.connect(self._retry_tray_setup)
+        self._tray_retry_attempts = 0
+        self._tray_max_retries = 30
 
         # Initialize File Search if enabled
         self._init_file_search()
@@ -261,8 +265,9 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_started = True
 
-        # Stop Call lifecycle polling and close Hover Pill overlay
+        # Stop Call lifecycle polling, tray retry timer, and close Hover Pill overlay
         self._call_poll_timer.stop()
+        self._tray_retry_timer.stop()
         self.hover_pill.hide_pill()
         self.hover_pill.close()
 
@@ -423,10 +428,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            self._notification_worker = NotificationWorker(
-                self.db,
-                call_detected_provider=self.call_controller.is_call_detected,
-            )
+            self._notification_worker = NotificationWorker(self.db)
             self._notification_worker.set_call_detected(self.call_controller.is_call_detected())
             self._notification_worker.notify.connect(self._on_meeting_notification)
             self._notification_worker.recording_reminder.connect(self._on_recording_reminder)
@@ -698,12 +700,64 @@ class MainWindow(QMainWindow):
 
         self.right_panel.set_viewing_context(ctx)
 
+    def ensure_tray_ready(
+        self,
+        *,
+        retry_interval_ms: int = 1000,
+        max_retries: int = 30,
+    ) -> bool:
+        """Ensure the system tray icon is ready, retrying with a bounded timer if needed."""
+        if self.tray_manager.is_visible():
+            self._tray_retry_timer.stop()
+            return True
+
+        self._tray_retry_attempts = 0
+        self._tray_max_retries = max(1, max_retries)
+        self._tray_retry_timer.start(max(1, retry_interval_ms))
+        return False
+
+    def _retry_tray_setup(self) -> None:
+        """Retry tray icon registration when StatusNotifierWatcher starts after login."""
+        if self._shutdown_started or self._quitting:
+            self._tray_retry_timer.stop()
+            return
+
+        if self.tray_manager.is_visible():
+            self._tray_retry_timer.stop()
+            return
+
+        self._tray_retry_attempts += 1
+        if self.tray_manager.setup() and self.tray_manager.is_visible():
+            self._tray_retry_timer.stop()
+            self.tray_manager.set_recording_state(self.middle_panel.is_recording)
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.setQuitOnLastWindowClosed(False)
+            logger.info(
+                "System tray icon initialized after %d retry attempt(s)",
+                self._tray_retry_attempts,
+            )
+            return
+
+        if self._tray_retry_attempts >= self._tray_max_retries:
+            self._tray_retry_timer.stop()
+            logger.warning(
+                "System tray did not become available after %d attempts",
+                self._tray_retry_attempts,
+            )
+
     def _open_settings(self):
         """Open settings dialog."""
         dialog = SettingsDialog(self)
         dialog.calendar_connected.connect(self._on_calendar_connected)
         dialog.calendar_disconnected.connect(self._on_calendar_disconnected)
+        dialog.call_ignore_list_changed.connect(self._on_call_ignore_list_changed)
         dialog.exec()
+
+    def _on_call_ignore_list_changed(self, ignored_apps: list[str]) -> None:
+        """Reconcile CallController immediately when Call Ignore List is saved in Settings."""
+        status = self.call_controller.set_ignore_list(ignored_apps)
+        self._sync_hover_pill_from_call_status(status)
 
     def _on_history_changed(self):
         """Handle history changes."""
@@ -712,9 +766,10 @@ class MainWindow(QMainWindow):
     def _sync_hover_pill_from_call_status(self, status: CallStatus) -> None:
         """Apply a CallStatus snapshot to the Hover Pill without redundant re-presents."""
         if status.state is CallState.CALL_ACTIVE and status.should_prompt:
-            if self.hover_pill.state is not HoverPillState.CALL_PROMPT:
-                meeting_link = self.call_controller.resolve_meeting_link()
-                self.hover_pill.apply_call_status(status, meeting_link=meeting_link)
+            if self.hover_pill.state in (HoverPillState.CALL_PROMPT, HoverPillState.ERROR):
+                return
+            meeting_link = self.call_controller.resolve_meeting_link()
+            self.hover_pill.apply_call_status(status, meeting_link=meeting_link)
             return
         self.hover_pill.apply_call_status(status)
 
@@ -736,8 +791,17 @@ class MainWindow(QMainWindow):
             self._notification_worker.set_call_detected(detected)
 
     def _on_call_auto_stop(self) -> None:
+        """Defer auto-stop so CallController is not mutated re-entrantly inside tick()."""
+        QTimer.singleShot(0, self._execute_call_auto_stop)
+
+    def _execute_call_auto_stop(self) -> None:
         """Auto-stop Recording when the 15s Auto-Stop Countdown elapses."""
-        if self.middle_panel.is_recording:
+        if self._shutdown_started or self._quitting:
+            return
+        if (
+            self.call_controller.state is CallState.AUTO_STOP_COUNTDOWN
+            and self.middle_panel.is_recording
+        ):
             self.middle_panel.stop_recording()
 
     def _on_hover_pill_record_requested(self) -> None:
@@ -745,10 +809,15 @@ class MainWindow(QMainWindow):
         if self.middle_panel.is_recording:
             return
         meeting_link = self.call_controller.resolve_meeting_link()
-        self.middle_panel.start_recording_quick(
+        started = self.middle_panel.start_recording_quick(
             event_id=meeting_link.event_id,
             title=meeting_link.title,
         )
+        if not started:
+            error_msg = (
+                getattr(self.middle_panel, "last_start_error", None) or "Failed to start recording"
+            )
+            self.hover_pill.show_error(error_msg)
 
     def _on_hover_pill_dismiss_requested(self) -> None:
         """Dismiss the Hover Pill prompt for the remainder of the current Call."""
@@ -801,7 +870,10 @@ class MainWindow(QMainWindow):
         self, elapsed_seconds: float, mic_level: float, system_level: float
     ) -> None:
         """Sync live elapsed timer and VU levels to the Hover Pill."""
-        if self.hover_pill.state is HoverPillState.RECORDING:
+        if self.hover_pill.state in (
+            HoverPillState.RECORDING,
+            HoverPillState.AUTO_STOP_COUNTDOWN,
+        ):
             self.hover_pill.update_recording(
                 elapsed_seconds=elapsed_seconds,
                 mic_level=mic_level,
@@ -825,9 +897,15 @@ class MainWindow(QMainWindow):
         self._last_stopped_rec_id = rec_id
         self.left_panel.refresh()
         if not self._shutdown_started and not self._quitting:
-            will_transcribe = bool(config.get("auto_transcribe", True) and config.get("api_key"))
-            status_text = "Saved · Transcribing…" if will_transcribe else "Saved"
-            self.hover_pill.show_post_stop(status_text=status_text)
+            stop_error = getattr(self.middle_panel, "last_stop_error", None)
+            if stop_error:
+                self.hover_pill.show_error(f"Save failed: {stop_error}")
+            else:
+                will_transcribe = bool(
+                    config.get("auto_transcribe", True) and config.get("api_key")
+                )
+                status_text = "Saved · Transcribing…" if will_transcribe else "Saved"
+                self.hover_pill.show_post_stop(status_text=status_text)
 
     def _on_meeting_metadata_changed(self, rec_id: str):
         """Handle meeting metadata changes (title, speakers, notes)."""
