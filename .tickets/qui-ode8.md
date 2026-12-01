@@ -1,6 +1,6 @@
 ---
 id: qui-ode8
-status: in_progress
+status: closed
 deps: [qui-01tf, qui-keb0]
 links: []
 created: 2026-12-01T16:00:39Z
@@ -23,3 +23,9 @@ Integrate Follow System Default audio, Call detection, Hover Pill, and always-re
 - Regression tests cover tray minimize-on-close vs explicit quit, autostart entry enable/disable, Hover Pill <-> MainWindow recording sync, and Follow System Default without A2DP false blocking.
 - Full verification suite passes (Ruff, Mypy, pytest, Rust checks/tests).
 
+
+## Notes
+
+**2026-12-01T17:19:27Z**
+
+Verified e671066: two-axis review passed (Standards + Spec); ./scripts/check.sh --mock green on main (ruff/mypy 74 files, maturin mock build, 215 pytest passed including 14 in test_daily_driver_integration.py, cargo fmt/check/test 28 passed; real-audio PipeWire checks skipped on no-libpipewire host).
