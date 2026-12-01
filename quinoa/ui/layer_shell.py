@@ -18,8 +18,8 @@ from enum import Enum
 from typing import Any, Protocol, cast
 
 from PyQt6 import sip
-from PyQt6.QtCore import QLibraryInfo, QMargins, QObject, Qt
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtCore import QLibraryInfo, QMargins, QObject, QPoint, Qt
+from PyQt6.QtGui import QCursor, QGuiApplication
 from PyQt6.QtWidgets import QWidget
 
 from quinoa.constants import HOVER_PILL_MARGIN
@@ -375,11 +375,28 @@ class ToolWindowSurfaceAdapter:
 
     def reposition(self, widget: QWidget) -> None:
         widget.adjustSize()
-        screen = QGuiApplication.primaryScreen()
+        size = widget.sizeHint().expandedTo(widget.size())
+
+        custom_pos = getattr(widget, "custom_position", None)
+        if isinstance(custom_pos, QPoint):
+            target_screen = (
+                QGuiApplication.screenAt(custom_pos)
+                or QGuiApplication.screenAt(QCursor.pos())
+                or QGuiApplication.primaryScreen()
+            )
+            if target_screen is None:
+                widget.move(custom_pos)
+                return
+            geo = target_screen.availableGeometry()
+            x = max(geo.left(), min(custom_pos.x(), geo.right() - size.width()))
+            y = max(geo.top(), min(custom_pos.y(), geo.bottom() - size.height()))
+            widget.move(x, y)
+            return
+
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
-        size = widget.sizeHint().expandedTo(widget.size())
         if self._config.anchor in (SurfaceAnchor.TOP_RIGHT, SurfaceAnchor.BOTTOM_RIGHT):
             x = geo.right() - size.width() - self._config.margin_right
         else:

@@ -697,3 +697,65 @@ def test_hover_pill_error_state_displays_message_survives_poll_and_dismisses(
     loop.exec()
     assert pill.state is HoverPillState.HIDDEN
     pill.close()
+
+
+def test_hover_pill_is_compact_draggable_and_preserves_custom_position(
+    qapp: QApplication,
+) -> None:
+    """HoverPill stays compact, supports dragging, and ToolWindowSurfaceAdapter preserves custom_position."""
+    from PyQt6.QtCore import QEvent, QPoint, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    from quinoa.ui.hover_pill import HoverPill
+
+    adapter = ToolWindowSurfaceAdapter()
+    pill = HoverPill(surface_adapter=adapter)
+    pill.show_call_prompt(meeting_title="Standup", app_name="Chrome")
+
+    # Compact pill height (no chunky empty padding around single row)
+    assert pill.sizeHint().height() <= 46
+
+    emitted: list[tuple[int, int]] = []
+    pill.position_changed.connect(lambda x, y: emitted.append((x, y)))
+
+    pill.move(100, 100)
+    press = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(4, 4),
+        QPointF(4, 4),
+        QPointF(104, 104),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    pill.mousePressEvent(press)
+
+    move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(4, 4),
+        QPointF(4, 4),
+        QPointF(244, 184),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    pill.mouseMoveEvent(move)
+
+    release = QMouseEvent(
+        QEvent.Type.MouseButtonRelease,
+        QPointF(4, 4),
+        QPointF(4, 4),
+        QPointF(244, 184),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    pill.mouseReleaseEvent(release)
+
+    assert pill.custom_position == QPoint(240, 180)
+    assert emitted == [(240, 180)]
+
+    # Switching states / repositioning honors custom_position instead of snapping back to edge
+    pill.show_recording(elapsed_seconds=5)
+    assert pill.custom_position == QPoint(240, 180)
+    pill.close()

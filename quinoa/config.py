@@ -44,6 +44,7 @@ DEFAULT_CONFIG = {
     # Call Detection & Startup
     "call_ignore_list": list(DEFAULT_CALL_IGNORE_LIST),
     "start_minimized_on_login": False,
+    "hover_pill_position": None,  # Optional [x, y] user-dragged position
 }
 
 

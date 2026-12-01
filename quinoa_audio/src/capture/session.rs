@@ -1378,7 +1378,14 @@ fn create_stream(
             }
         })
         .param_changed(|_, user_data, id, param| {
-            // NULL means to clear the format.
+            // Only handle Format parameter updates. PipeWire frequently clears
+            // non-Format params (e.g. Latency, Buffers, Tag) with param=None
+            // during Bluetooth/device hotplugs; ignoring non-Format ids first
+            // prevents wiping negotiated format and stalling audio capture.
+            if id != pw::spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            // NULL Format param means to clear the negotiated format.
             let Some(param) = param else {
                 user_data.negotiated.store(0, Ordering::Release);
                 user_data
@@ -1386,9 +1393,6 @@ fn create_stream(
                     .store(false, Ordering::Release);
                 return;
             };
-            if id != pw::spa::param::ParamType::Format.as_raw() {
-                return;
-            }
 
             let (media_type, media_subtype) = match format_utils::parse_format(param) {
                 Ok(v) => v,

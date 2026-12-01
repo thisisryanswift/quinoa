@@ -166,13 +166,13 @@ CITATION_BUTTON = """
 # Hover Pill compact floating overlay styles
 HOVER_PILL_CONTAINER = """
     QFrame#hoverPillContainer {
-        background-color: rgba(30, 32, 36, 238);
-        border: 1px solid rgba(255, 255, 255, 36);
-        border-radius: 18px;
+        background-color: rgba(28, 30, 34, 240);
+        border: 1px solid rgba(255, 255, 255, 34);
+        border-radius: 16px;
     }
     QFrame#hoverPillContainer QLabel {
         color: #f4f6f8;
-        font-size: 12px;
+        font-size: 11px;
     }
 """
 
@@ -181,9 +181,9 @@ HOVER_PILL_PRIMARY_BUTTON = """
         background-color: #e74c3c;
         color: white;
         border: none;
-        border-radius: 10px;
-        padding: 4px 10px;
-        font-size: 12px;
+        border-radius: 9px;
+        padding: 3px 9px;
+        font-size: 11px;
         font-weight: bold;
     }
     QPushButton:hover {
@@ -199,9 +199,9 @@ HOVER_PILL_ACCENT_BUTTON = """
         background-color: #3498db;
         color: white;
         border: none;
-        border-radius: 10px;
-        padding: 4px 10px;
-        font-size: 12px;
+        border-radius: 9px;
+        padding: 3px 9px;
+        font-size: 11px;
         font-weight: bold;
     }
     QPushButton:hover {
@@ -211,15 +211,15 @@ HOVER_PILL_ACCENT_BUTTON = """
 
 HOVER_PILL_SECONDARY_BUTTON = """
     QPushButton {
-        background-color: rgba(255, 255, 255, 24);
+        background-color: rgba(255, 255, 255, 22);
         color: #e6e9ed;
-        border: 1px solid rgba(255, 255, 255, 28);
-        border-radius: 10px;
-        padding: 4px 9px;
-        font-size: 12px;
+        border: 1px solid rgba(255, 255, 255, 26);
+        border-radius: 9px;
+        padding: 3px 8px;
+        font-size: 11px;
     }
     QPushButton:hover {
-        background-color: rgba(255, 255, 255, 42);
+        background-color: rgba(255, 255, 255, 40);
     }
     QPushButton:disabled {
         color: rgba(230, 233, 237, 100);

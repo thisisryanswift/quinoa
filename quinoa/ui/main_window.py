@@ -115,6 +115,16 @@ class MainWindow(QMainWindow):
 
         # Hover Pill compact floating overlay (ADR 0003)
         self.hover_pill = HoverPill()
+        saved_pill_pos = config.get("hover_pill_position")
+        if (
+            isinstance(saved_pill_pos, list)
+            and len(saved_pill_pos) == 2
+            and all(isinstance(v, int) for v in saved_pill_pos)
+        ):
+            self.hover_pill.set_custom_position(saved_pill_pos[0], saved_pill_pos[1])
+        self.hover_pill.position_changed.connect(
+            lambda x, y: config.set("hover_pill_position", [x, y])
+        )
         self.hover_pill.record_requested.connect(self._on_hover_pill_record_requested)
         self.hover_pill.dismiss_requested.connect(self._on_hover_pill_dismiss_requested)
         self.hover_pill.ignore_app_requested.connect(self._on_hover_pill_ignore_app_requested)

@@ -13,12 +13,13 @@ import logging
 import math
 from enum import Enum
 
-from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPaintEvent
+from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -152,6 +153,7 @@ class HoverPill(QWidget):
     stop_now_requested = pyqtSignal()
     open_requested = pyqtSignal()
     state_changed = pyqtSignal(object)  # HoverPillState
+    position_changed = pyqtSignal(int, int)
 
     def __init__(
         self,
@@ -171,12 +173,16 @@ class HoverPill(QWidget):
         self._current_app_name: str | None = None
         self._current_track_warning: str | None = None
         self._elapsed_seconds: float = 0.0
+        self._custom_position: QPoint | None = None
+        self._drag_offset: QPoint | None = None
 
         self._post_stop_timer = QTimer(self)
         self._post_stop_timer.setSingleShot(True)
         self._post_stop_timer.timeout.connect(self.hide_pill)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._surface_adapter.configure(self, self._surface_config)
 
         self._build_ui()
@@ -185,16 +191,18 @@ class HoverPill(QWidget):
     def _build_ui(self) -> None:
         root_layout = QHBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         self._container = QFrame(self)
         self._container.setObjectName("hoverPillContainer")
         self._container.setStyleSheet(HOVER_PILL_CONTAINER)
+        self._container.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         container_layout = QHBoxLayout(self._container)
-        container_layout.setContentsMargins(12, 8, 12, 8)
-        container_layout.setSpacing(8)
+        container_layout.setContentsMargins(10, 5, 10, 5)
+        container_layout.setSpacing(6)
 
         self._stack = QStackedWidget(self._container)
-        self._stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self._stack.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         container_layout.addWidget(self._stack)
         root_layout.addWidget(self._container)
 
@@ -345,6 +353,56 @@ class HoverPill(QWidget):
     def state(self) -> HoverPillState:
         """Current Hover Pill UI state."""
         return self._state
+
+    @property
+    def custom_position(self) -> QPoint | None:
+        """User-dragged custom screen position, or None to use default edge anchor."""
+        return self._custom_position
+
+    def set_custom_position(self, x: int, y: int) -> None:
+        """Set a persistent user-chosen screen position for the Hover Pill."""
+        self._custom_position = QPoint(int(x), int(y))
+
+    def clear_custom_position(self) -> None:
+        """Reset to default screen-edge anchor positioning."""
+        self._custom_position = None
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:
+        if event is not None and event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, QPushButton):
+                self._drag_offset = event.globalPosition().toPoint() - self.pos()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent | None) -> None:
+        if (
+            event is not None
+            and self._drag_offset is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            new_pos = event.globalPosition().toPoint() - self._drag_offset
+            self.move(new_pos)
+            self._custom_position = QPoint(new_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:
+        if (
+            event is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._drag_offset is not None
+        ):
+            self._drag_offset = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            if self._custom_position is not None:
+                self.position_changed.emit(self._custom_position.x(), self._custom_position.y())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     @property
     def surface_mode(self) -> SurfaceMode:
