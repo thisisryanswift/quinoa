@@ -1144,3 +1144,42 @@ def test_settings_save_reconciles_call_controller_ignore_list_immediately(
         assert window.hover_pill.state is HoverPillState.CALL_PROMPT
     finally:
         window.request_quit()
+
+
+def test_minimized_tray_retry_exhaustion_shows_window_and_enables_quit_on_close(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """If StatusNotifier never appears under --minimized, show the window so it isn't invisible."""
+    from quinoa.main import configure_startup_window
+
+    window, _store, _db, _monitor, _fake_session, _configs, _clock = _build_integrated_main_window(
+        monkeypatch, tmp_path
+    )
+    window.tray_manager._visible = False
+    window.tray_manager.setup = MagicMock(return_value=False)
+    shown_maximized: list[bool] = []
+    monkeypatch.setattr(window, "showMaximized", lambda: shown_maximized.append(True))
+
+    try:
+        configure_startup_window(
+            qapp,
+            window,
+            minimized=True,
+            tray_retry_interval_ms=10,
+            tray_max_retries=2,
+        )
+        assert qapp.quitOnLastWindowClosed() is False
+        assert shown_maximized == []
+
+        window._retry_tray_setup()
+        assert shown_maximized == []
+        assert qapp.quitOnLastWindowClosed() is False
+
+        # Exhausting retries falls back to showing the window and enabling quit-on-close
+        window._retry_tray_setup()
+        assert shown_maximized == [True]
+        assert qapp.quitOnLastWindowClosed() is True
+        assert not window._tray_retry_timer.isActive()
+    finally:
+        qapp.setQuitOnLastWindowClosed(True)
+        window.request_quit()

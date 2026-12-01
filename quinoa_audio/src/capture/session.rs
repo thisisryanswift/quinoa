@@ -1912,15 +1912,15 @@ fn connect_and_run(
         .connect_rc(None)
         .map_err(|e| SessionError::Recoverable(format!("Failed to connect to core: {:?}", e)))?;
 
-    // Add listener for core events (disconnect). Avoid stderr noise: emit only
-    // through the audio-event channel.
+    // Quit the mainloop on fatal core disconnect so run_audio_thread's outer
+    // reconnect loop marks tracks disconnected, pads silence, and reconnects.
+    let loop_for_error = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
-        .error(|id, seq, res, message| {
-            let _ = id;
-            let _ = seq;
-            let _ = res;
-            let _ = message;
+        .error(move |id, _seq, _res, _message| {
+            if id == pw::core::PW_ID_CORE {
+                loop_for_error.quit();
+            }
         })
         .register();
 
@@ -2276,8 +2276,8 @@ fn connect_and_run(
             let sys_loss = levels_clone2.sys.take_delta();
 
             // --- Mic track health, loss accounting & silence padding ---
-            {
-                let mut state = mic_state_clone.lock().unwrap_or_else(|e| e.into_inner());
+            let mic_retry_target: Option<Option<String>> = {
+                let state = mic_state_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let mut recovery = mic_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let stream_state = state
                     .stream
@@ -2311,94 +2311,123 @@ fn connect_and_run(
                 if tick.reattached {
                     let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
                         track: TrackKind::Mic,
-                        device_id: dev_id,
+                        device_id: dev_id.clone(),
                     });
                 }
                 if tick.channel_disconnected {
                     mic_handle_clone.failed.store(true, Ordering::Release);
                 }
 
-                // Attempt automatic re-attach when stream entered Error or was dropped.
+                // Decide whether to attempt re-attach, then release both mutex
+                // guards BEFORE calling create_mic_stream (which locks recovery
+                // and may synchronously invoke state_changed).
                 if stream_state == STREAM_STATE_ERROR {
                     let mut last_retry = last_mic_retry.lock().unwrap_or_else(|e| e.into_inner());
                     if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500) {
                         *last_retry = now;
-                        if let Ok(new_stream) = create_mic_stream(
-                            core_clone.clone(),
-                            state.routing.target_object(),
-                            &mic_handle_clone,
-                            levels_clone2.clone(),
-                            is_paused_clone.clone(),
-                            mic_expected,
-                            mic_recovery_clone.clone(),
-                            event_tx_clone.clone(),
-                        ) {
-                            new_stream.active.store(true, Ordering::Release);
-                            new_stream.ready.store(true, Ordering::Release);
-                            state.stream = Some(new_stream);
-                        }
+                        Some(dev_id)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(target_device) = mic_retry_target {
+                if let Ok(new_stream) = create_mic_stream(
+                    core_clone.clone(),
+                    target_device.as_deref(),
+                    &mic_handle_clone,
+                    levels_clone2.clone(),
+                    is_paused_clone.clone(),
+                    mic_expected,
+                    mic_recovery_clone.clone(),
+                    event_tx_clone.clone(),
+                ) {
+                    new_stream.active.store(true, Ordering::Release);
+                    new_stream.ready.store(true, Ordering::Release);
+                    let mut state = mic_state_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    state.stream = Some(new_stream);
                 }
             }
 
             // --- System audio track health, loss accounting & silence padding ---
             if let Some(ref sys_worker_handle) = sys_handle_clone {
-                let mut sys = sys_stream_clone.lock().unwrap_or_else(|e| e.into_inner());
-                let mut recovery = sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
-                let stream_state = sys
-                    .as_ref()
-                    .map(|s| s.stream_state.load(Ordering::Acquire))
-                    .unwrap_or(STREAM_STATE_ERROR);
+                let should_retry_sys = {
+                    let sys = sys_stream_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut recovery = sys_recovery_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    let stream_state = sys
+                        .as_ref()
+                        .map(|s| s.stream_state.load(Ordering::Acquire))
+                        .unwrap_or(STREAM_STATE_ERROR);
 
-                if stream_state == STREAM_STATE_DISCONNECTED || stream_state == STREAM_STATE_ERROR {
-                    if recovery.on_stream_disconnected(now) {
-                        let _ = event_tx_clone.send(InternalAudioEvent::TrackDisconnected {
-                            track: TrackKind::System,
-                            device_id: None,
-                            reason: Some("system audio stream disconnected".to_string()),
-                        });
+                    if stream_state == STREAM_STATE_DISCONNECTED
+                        || stream_state == STREAM_STATE_ERROR
+                    {
+                        if recovery.on_stream_disconnected(now) {
+                            let _ = event_tx_clone.send(InternalAudioEvent::TrackDisconnected {
+                                track: TrackKind::System,
+                                device_id: None,
+                                reason: Some("system audio stream disconnected".to_string()),
+                            });
+                        }
+                    } else if stream_state == STREAM_STATE_STREAMING && !recovery.is_connected() {
+                        if let Ok((true, _)) =
+                            recovery.on_stream_connected(now, paused, |frames| {
+                                try_send_silence(&sys_worker_handle.tx, frames)
+                            })
+                        {
+                            let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
+                                track: TrackKind::System,
+                                device_id: None,
+                            });
+                        }
                     }
-                } else if stream_state == STREAM_STATE_STREAMING && !recovery.is_connected() {
-                    if let Ok((true, _)) = recovery.on_stream_connected(now, paused, |frames| {
+
+                    let tick = recovery.on_tick(now, paused, sys_loss, |frames| {
                         try_send_silence(&sys_worker_handle.tx, frames)
-                    }) {
+                    });
+                    if tick.reattached {
                         let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
                             track: TrackKind::System,
                             device_id: None,
                         });
                     }
-                }
+                    if tick.channel_disconnected {
+                        sys_worker_handle.failed.store(true, Ordering::Release);
+                    }
 
-                let tick = recovery.on_tick(now, paused, sys_loss, |frames| {
-                    try_send_silence(&sys_worker_handle.tx, frames)
-                });
-                if tick.reattached {
-                    let _ = event_tx_clone.send(InternalAudioEvent::TrackConnected {
-                        track: TrackKind::System,
-                        device_id: None,
-                    });
-                }
-                if tick.channel_disconnected {
-                    sys_worker_handle.failed.store(true, Ordering::Release);
-                }
-
-                if stream_state == STREAM_STATE_ERROR {
-                    let mut last_retry = last_sys_retry.lock().unwrap_or_else(|e| e.into_inner());
-                    if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500) {
-                        *last_retry = now;
-                        if let Ok(new_stream) = create_system_stream(
-                            core_clone.clone(),
-                            sys_worker_handle,
-                            levels_clone2.clone(),
-                            is_paused_clone.clone(),
-                            sys_expected,
-                            sys_recovery_clone.clone(),
-                            event_tx_clone.clone(),
-                        ) {
-                            new_stream.active.store(true, Ordering::Release);
-                            new_stream.ready.store(true, Ordering::Release);
-                            *sys = Some(new_stream);
+                    if stream_state == STREAM_STATE_ERROR {
+                        let mut last_retry =
+                            last_sys_retry.lock().unwrap_or_else(|e| e.into_inner());
+                        if now.saturating_duration_since(*last_retry) >= Duration::from_millis(500)
+                        {
+                            *last_retry = now;
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    }
+                };
+
+                // Release both mutex guards before create_system_stream.
+                if should_retry_sys {
+                    if let Ok(new_stream) = create_system_stream(
+                        core_clone.clone(),
+                        sys_worker_handle,
+                        levels_clone2.clone(),
+                        is_paused_clone.clone(),
+                        sys_expected,
+                        sys_recovery_clone.clone(),
+                        event_tx_clone.clone(),
+                    ) {
+                        new_stream.active.store(true, Ordering::Release);
+                        new_stream.ready.store(true, Ordering::Release);
+                        let mut sys = sys_stream_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        *sys = Some(new_stream);
                     }
                 }
             }

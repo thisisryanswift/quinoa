@@ -742,9 +742,14 @@ class MainWindow(QMainWindow):
         if self._tray_retry_attempts >= self._tray_max_retries:
             self._tray_retry_timer.stop()
             logger.warning(
-                "System tray did not become available after %d attempts",
+                "System tray did not become available after %d attempts; showing main window",
                 self._tray_retry_attempts,
             )
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.setQuitOnLastWindowClosed(True)
+            if not self.isVisible():
+                self.showMaximized()
 
     def _open_settings(self):
         """Open settings dialog."""

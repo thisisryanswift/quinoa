@@ -81,6 +81,7 @@ pub fn build_mic_stream_properties(
     if let MicRoutingMode::Manual(id) = routing {
         props.push(("target.object", id.clone()));
         props.push(("node.dont-reconnect", "true".to_string()));
+        props.push(("node.dont-fallback", "true".to_string()));
     }
     props
 }
@@ -502,6 +503,10 @@ mod tests {
         );
         assert_eq!(
             props.get("node.dont-reconnect").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            props.get("node.dont-fallback").map(String::as_str),
             Some("true")
         );
     }
