@@ -116,6 +116,83 @@ def test_mock_self_exclusion_filters_quinoa_capture_streams() -> None:
         monitor.stop()
 
 
+def test_mock_self_exclusion_filters_pw_stream_new_media_name_defaults() -> None:
+    """Realistic pw_stream_new defaults (node_name='python3.12', media_name='quinoa-*') are excluded."""
+    monitor = quinoa_audio.subscribe_device_changes()
+    try:
+        # Matches real pw_stream_new(core, "quinoa-mic", ...) defaults where node.name is the
+        # Python binary, application.name may be absent, and media.name carries the stream name.
+        monitor.inject_stream_started(
+            311,
+            application_name=None,
+            node_name="python3.12",
+            media_name="quinoa-mic",
+            application_process_id=None,
+        )
+        monitor.inject_stream_started(
+            312,
+            application_name="python3.12",
+            node_name="python3.12",
+            media_name="quinoa-sys",
+            application_process_id=os.getpid() + 1000,
+        )
+        assert monitor.poll_stream_events() == []
+
+        for stream_id in (311, 312):
+            monitor.inject_stream_ended(stream_id)
+        assert monitor.poll_stream_events() == []
+
+        # A non-Quinoa Python stream with a different PID must still be reported.
+        monitor.inject_stream_started(
+            313,
+            application_name=None,
+            node_name="python3.12",
+            media_name="voice-dictation",
+            application_process_id=os.getpid() + 2000,
+        )
+        events = monitor.poll_stream_events()
+        assert [(e.type_, e.stream_id, e.node_name, e.media_name) for e in events] == [
+            ("stream_started", 313, "python3.12", "voice-dictation")
+        ]
+    finally:
+        monitor.stop()
+
+
+def test_mock_stream_monitor_peak_meters_are_ignored() -> None:
+    """PipeWire peak-monitor streams (stream.monitor='true') do not trigger Calls."""
+    monitor = quinoa_audio.subscribe_device_changes()
+    try:
+        monitor.inject_stream_started(
+            401,
+            application_name="plasma-pa",
+            node_name="Peak detect",
+            media_name="Peak detect",
+            stream_monitor="true",
+        )
+        monitor.inject_stream_started(
+            402,
+            application_name="pavucontrol",
+            node_name="Peak detect",
+            media_name="Peak detect",
+            stream_monitor="1",
+        )
+        assert monitor.poll_stream_events() == []
+
+        monitor.inject_stream_started(
+            403,
+            application_name="Zoom",
+            node_name="zoom-mic",
+            media_name="Zoom Meeting",
+            stream_monitor="false",
+        )
+        events = monitor.poll_stream_events()
+        assert [(e.type_, e.stream_id, e.application_name) for e in events] == [
+            ("stream_started", 403, "Zoom")
+        ]
+    finally:
+        monitor.stop()
+
+
 def test_mock_device_add_remove_id_and_name_consistency() -> None:
     """Removing a tracked device resolves the exact same device_id and device_name as add."""
     monitor = quinoa_audio.subscribe_device_changes()
